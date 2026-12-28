@@ -127,6 +127,18 @@ function render(s) {
   if (!s.activity.length) at.innerHTML = '<p class="vazio">Nenhuma transferência ativa</p><div class="barra idle"><i></i></div>';
   else {
     at.innerHTML = '';
+    const cancelar = (id, texto) => {
+      const bt = document.createElement('button');
+      bt.className = 'sec compact';
+      bt.textContent = texto;
+      bt.title = id ? 'Cancelar envio' : 'Cancelar todos os envios';
+      bt.setAttribute('aria-label', bt.title);
+      bt.onclick = () => chamar(bt, 'cancelarEnvio', id);
+      return bt;
+    };
+    if (api.cancelarEnvio && s.activity.some(a => a.type === 'enviando')) {
+      at.appendChild(cancelar(null, 'Cancelar tudo'));
+    }
     for (const a of s.activity) {
       const pct = a.total ? Math.min(100, (a.done / a.total) * 100) : 0;
       const el = document.createElement('div');
@@ -135,6 +147,16 @@ function render(s) {
       el.children[0].textContent = a.type;
       el.children[1].textContent = a.name;
       el.children[2].textContent = a.total ? `${fmt(a.done)} / ${fmt(a.total)}` : fmt(a.done);
+      if (a.type === 'enviando' && api.cancelarEnvio) {
+        const taxa = a.done * 1000 / Math.max(1, Date.now() - a.started);
+        const restante = taxa && a.total > a.done ? Math.ceil((a.total - a.done) / taxa) : 0;
+        const info = document.createElement('span');
+        info.className = 'ritmo';
+        info.textContent = a.espera ? `Aguardando o Telegram · ${a.espera}s`
+          : `${fmt(Math.round(taxa))}/s` + (restante ? ` · faltam ${Math.floor(restante / 60)}min ${restante % 60}s` : '');
+        el.children[2].append(' ', cancelar(a.id, '×'));
+        el.appendChild(info);
+      }
       at.appendChild(el);
     }
   }

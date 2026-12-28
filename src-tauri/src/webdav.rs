@@ -1185,6 +1185,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelar_substituicao_no_meio_preserva_antigo() -> Result<(), String> {
+        let (mut srv, mem) = iniciar_servidor_teste(4, false).await?;
+        let auth = [("Authorization", "Bearer tok-secreto")];
+        assert_eq!(http_req(srv.port, "PUT", "/x", &auth, b"old").await?.0, 201);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        let ctx = srv.ctx.clone();
+        let req = Request::new(Body::from_stream(ReceiverStream::new(rx)));
+        let task = tokio::spawn(async move { tratar_put(&ctx, req, "/x").await });
+        tx.send(Ok(Bytes::from_static(b"abcdef"))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while mem.total_mensagens() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = srv.ativas()[0].id.clone();
+        srv.ctx.cancelar(Some(&id));
+        drop(tx);
+        assert_eq!(task.await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(mem.total_mensagens(), 1);
+        for m in ["PUT", "DELETE"] {
+            assert_eq!(http_req(srv.port, m, "/x", &auth, b"").await?.0, 403);
+        }
+        assert_eq!(http_req(srv.port, "GET", "/x", &auth, b"").await?.2, b"old");
+        srv.encerrar().await;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn dois_documentos_reais_em_servidor_falso() -> Result<(), String> {
+        let (mut srv, mem) = iniciar_servidor_teste(PART_SIZE, false).await?;
+        let bloco = Bytes::from(vec![42; 1024 * 1024]);
+        let stream = futures_util::stream::iter(
+            (0..1901).map(move |_| Ok::<_, std::io::Error>(bloco.clone())),
+        );
+        let req = Request::builder()
+            .header(header::CONTENT_LENGTH, PART_SIZE + 1024 * 1024)
+            .body(Body::from_stream(stream))
+            .unwrap();
+        assert_eq!(tratar_put(&srv.ctx, req, "/grande").await.status(), 201);
+        assert_eq!(mem.total_mensagens(), 2);
+        let partes = srv
+            .ctx
+            .indice
+            .lock()
+            .await
+            .get("/grande")
+            .unwrap()
+            .parts
+            .clone()
+            .unwrap();
+        assert_eq!((partes[0].size, partes[1].size), (PART_SIZE, 1024 * 1024));
+        srv.encerrar().await;
+        Ok(())
+    }
+    #[tokio::test]
     async fn webdav_fluxo_completo_multipart_cifrado_range_move_delete() -> Result<(), String> {
         let (mut srv, mem) = iniciar_servidor_teste(50, true).await?;
         let auth = [("Authorization", "Bearer tok-secreto")];

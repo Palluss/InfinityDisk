@@ -239,6 +239,24 @@ const atualizaModo = () => {
   $('rcCache').classList.toggle('ativo', modo === 'cache');
 };
 document.querySelectorAll('input[name=modoEnvio]').forEach((r) => r.addEventListener('change', atualizaModo));
+// Persist login preferences even if the user closes the window immediately.
+for (const [id, campo] of [['optAutoStart', 'autoStart'], ['optAutoMount', 'autoMount']]) {
+  const caixa = $(id);
+  caixa.onchange = async () => {
+    const valor = caixa.checked;
+    const salvar = $('btSalvarOpc');
+    salvar.disabled = true;
+    $('optAutoStart').disabled = $('optAutoMount').disabled = true;
+    try {
+      const ok = await chamar(null, 'salvarOpcoes', { [campo]: valor });
+      if (!ok) caixa.checked = !valor;
+      else toast(caixa.parentElement.textContent.trim() + (valor ? ' ativado.' : ' desativado.'));
+    } finally {
+      salvar.disabled = false;
+      $('optAutoStart').disabled = $('optAutoMount').disabled = false;
+    }
+  };
+}
 async function carregarOpcoes() {
   const o = await chamar(null, 'opcoes');
   if (!o) return;

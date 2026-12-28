@@ -469,8 +469,9 @@ impl Engine {
     }
 
     async fn salvar_config_atual(&self) -> Result<(), String> {
-        let cfg = self.rt.lock().await.config.clone();
-        salvar_config(&cfg, &self.caminhos)
+        // Serialize snapshots and renames so a background save cannot undo a login preference.
+        let rt = self.rt.lock().await;
+        salvar_config(&rt.config, &self.caminhos)
     }
 
     async fn criar_cliente_tg(

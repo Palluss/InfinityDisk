@@ -1432,4 +1432,59 @@ mod tests {
         srv.encerrar().await;
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "Requires rclone, FUSE and an isolated writable mount"]
+    async fn fuse_substituicao_cancelada() -> Result<(), String> {
+        use crate::mount::{Mounter, OpcoesMontagem};
+        use std::io::Write;
+        let (mut srv, mem) = iniciar_servidor_teste(1024 * 1024, false).await?;
+        let base = std::env::temp_dir().join(format!("teste fuse {}", rand::random::<u64>()));
+        let alvo = base.join("unidade teste");
+        let mut m = Mounter::novo(None, base.join("cache vazio"));
+        m.mount(OpcoesMontagem {
+            letter: alvo.display().to_string(),
+            port: srv.port,
+            token: "tok-secreto".into(),
+            label: "prova".into(),
+            cache_size_gb: 1,
+            com_cache: false,
+        })
+        .await?;
+        let nome = alvo.join("teste.bin");
+        std::fs::write(&nome, b"old").unwrap();
+        let nome2 = nome.clone();
+        let escrita = tokio::task::spawn_blocking(move || {
+            let mut out = std::fs::File::create(nome2).unwrap();
+            let bloco = vec![32; 1024 * 1024];
+            for _ in 0..64 {
+                if out.write_all(&bloco).is_err() {
+                    break;
+                }
+            }
+        });
+        let iniciou = tokio::time::timeout(Duration::from_secs(10), async {
+            while mem.total_mensagens() < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let em_fluxo = srv
+            .ativas()
+            .iter()
+            .any(|a| a.kind == "enviando" && a.total == 0);
+        srv.ctx.cancelar(None);
+        escrita.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let final_bytes = std::fs::read(&nome);
+        m.unmount().await?;
+        srv.encerrar().await;
+        std::fs::remove_dir_all(base).map_err(|e| e.to_string())?;
+        assert!(iniciou && em_fluxo);
+        assert_eq!(mem.total_mensagens(), 1);
+        assert_eq!(final_bytes.unwrap(), b"old");
+        Ok(())
+    }
 }

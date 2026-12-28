@@ -7,6 +7,7 @@ use crate::index_store::{
     base_of, norm, parent_of, tag_parte, ChatRef, ErroIndice, IndexStore, NoIndice, Parte,
 };
 use crate::pastas;
+use crate::telegram::upload::Medidas;
 use crate::telegram::{EnvioFluxo, StorageBackend, CHUNK_DOWNLOAD};
 use axum::body::Body;
 use axum::extract::State;
@@ -22,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
@@ -49,6 +50,10 @@ pub struct AtividadeTransferencia {
     pub done: u64,
     pub total: u64,
     pub started: u64,
+    #[serde(default)]
+    pub espera: u64,
+    #[serde(skip)]
+    cancelado: Arc<AtomicBool>,
 }
 
 /// Eventos emitidos pelo servidor `WebDAV` para o motor principal.
@@ -71,6 +76,8 @@ pub struct DriveContext {
     pub carencia_apagar_ms: u64,
     pub cifrar_envios: Arc<AtomicBool>,
     pub ativas: Arc<Mutex<HashMap<String, AtividadeTransferencia>>>,
+    bloqueados: Arc<Mutex<HashMap<String, Instant>>>,
+    fluxos: Arc<tokio::sync::Semaphore>,
     ultimo_evento_ms: Arc<AtomicU64>,
     pub eventos_tx: mpsc::UnboundedSender<EventoDrive>,
 }
@@ -128,14 +135,37 @@ impl DriveServer {
     /// Lista transferencias ativas no momento.
     #[must_use]
     pub fn ativas(&self) -> Vec<AtividadeTransferencia> {
-        self.ctx
-            .ativas
-            .lock()
-            .map_or_else(|_| Vec::new(), |g| g.values().cloned().collect())
+        self.ctx.ativas.lock().map_or_else(
+            |_| Vec::new(),
+            |g| {
+                g.values()
+                    .cloned()
+                    .map(|mut a| {
+                        if a.kind == "enviando" {
+                            a.espera = self.ctx.storage.espera();
+                        }
+                        a
+                    })
+                    .collect()
+            },
+        )
     }
 }
 
 impl DriveContext {
+    pub(crate) fn cancelar(&self, id: Option<&str>) {
+        for item in self.ativas.lock().unwrap().values() {
+            if item.kind == "enviando" && id.is_none_or(|s| s == item.id) {
+                item.cancelado.store(true, Ordering::Release);
+            }
+        }
+    }
+    fn bloqueado(&self, path: &str) -> bool {
+        let mut b = self.bloqueados.lock().unwrap();
+        b.retain(|_, fim| *fim > Instant::now());
+        b.contains_key(path)
+    }
+
     /// Constroi contexto padrao com tamanho de parte de 1900 MiB.
     #[must_use]
     pub fn novo(
@@ -153,6 +183,8 @@ impl DriveContext {
             carencia_apagar_ms: CARENCIA_APAGAR_PADRAO_MS,
             cifrar_envios,
             ativas: Arc::new(Mutex::new(HashMap::new())),
+            bloqueados: Default::default(),
+            fluxos: Arc::new(tokio::sync::Semaphore::new(4)),
             ultimo_evento_ms: Arc::new(AtomicU64::new(0)),
             eventos_tx,
         }
@@ -163,7 +195,7 @@ impl DriveContext {
     }
 
     fn track(&self, kind: &str, name: &str, total: u64) -> String {
-        let mut rnd = [0u8; 4];
+        let mut rnd = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut rnd);
         let id = hex::encode(rnd);
         let item = AtividadeTransferencia {
@@ -173,6 +205,8 @@ impl DriveContext {
             done: 0,
             total,
             started: agora_ms(),
+            espera: 0,
+            cancelado: Default::default(),
         };
         if let Ok(mut g) = self.ativas.lock() {
             g.insert(id.clone(), item);
@@ -355,7 +389,14 @@ async fn tratar_requisicao(State(ctx): State<DriveContext>, req: Request<Body>) 
         "GET" | "HEAD" => {
             tratar_get(&ctx, req.method() == Method::HEAD, req.headers(), &caminho).await
         }
-        "PUT" => tratar_put(&ctx, req, &caminho).await,
+        "PUT" | "DELETE" if ctx.bloqueado(&caminho) => {
+            resposta_simples(StatusCode::FORBIDDEN, "Envio cancelado")
+        }
+        "PUT" => tokio::spawn(async move { tratar_put(&ctx, req, &caminho).await })
+            .await
+            .unwrap_or_else(|_| {
+                resposta_simples(StatusCode::INTERNAL_SERVER_ERROR, "Falha no envio")
+            }),
         "DELETE" => tratar_delete(&ctx, &caminho).await,
         "MKCOL" => tratar_mkcol(&ctx, &caminho).await,
         "MOVE" => tratar_move_copy(&ctx, req.headers(), &caminho, false).await,
@@ -654,6 +695,8 @@ struct EstadoPut {
     no_envio: u64,
     enviado_antes: u64,
     track_id: String,
+    cancelado: Arc<AtomicBool>,
+    medidas: Arc<Mutex<Medidas>>,
 }
 
 impl EstadoPut {
@@ -677,6 +720,8 @@ impl EstadoPut {
             envio: None,
             no_envio: 0,
             enviado_antes: 0,
+            cancelado: ctx.ativas.lock().unwrap()[&track_id].cancelado.clone(),
+            medidas: Default::default(),
             track_id,
         }
     }
@@ -697,9 +742,10 @@ impl EstadoPut {
         } else {
             self.nome.clone()
         };
-        let env = ctx
+        let mut env = ctx
             .storage
             .novo_envio(nome_tg, tam, self.canal_ref.clone(), self.chave)?;
+        env.acompanhar(self.cancelado.clone(), self.medidas.clone());
         self.envio = Some(env);
         self.no_envio = 0;
         Ok(())
@@ -759,8 +805,26 @@ async fn consumir_stream_put(
     st: &mut EstadoPut,
     body: Body,
 ) -> Result<(), String> {
+    // Unknown-length PUTs can buffer up to 10 MiB before Telegram selects the file type.
+    let cancelado = st.cancelado.clone();
+    let cancelar = async {
+        while !cancelado.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::pin!(cancelar);
+    let _fluxo = tokio::select! {
+      permit=ctx.fluxos.acquire()=>permit.map_err(|e|e.to_string())?,
+      _=&mut cancelar=>return Err("Envio cancelado".into()),
+    };
     let mut stream = body.into_data_stream();
-    while let Some(item) = stream.next().await {
+    while let Some(item) = tokio::select! {
+       item=stream.next()=>item,
+       _=&mut cancelar=>return Err("Envio cancelado".into()),
+    } {
+        if st.cancelado.load(Ordering::Acquire) {
+            return Err("Envio cancelado".into());
+        }
         let mut chunk = item.map_err(|e| format!("Falha ao ler corpo PUT: {e}"))?;
         while !chunk.is_empty() {
             if st.envio.is_none() {
@@ -772,7 +836,15 @@ async fn consumir_stream_put(
                 .min(chunk.len());
             let fatia = chunk.split_to(take);
             if let Some(ref mut env) = st.envio {
-                let rec = env.escrever(&fatia).await?;
+                let mut rec = env.escrever(&fatia).await?;
+                if matches!(env, EnvioFluxo::Telegram(_)) {
+                    rec = st
+                        .medidas
+                        .lock()
+                        .unwrap()
+                        .bytes
+                        .saturating_sub(st.enviado_antes);
+                }
                 ctx.atualizar_progresso(&st.track_id, st.enviado_antes.saturating_add(rec));
             }
             st.no_envio = st.no_envio.saturating_add(take as u64);
@@ -799,12 +871,15 @@ async fn desfazer_put(ctx: &DriveContext, st: &mut EstadoPut) {
     }
     if !st.partes.is_empty() {
         let ids: Vec<i64> = st.partes.iter().map(|p| p.msg_id).collect();
-        let _ = ctx
+        if ctx
             .storage
             .delete_messages(&ids, st.canal_ref.as_ref())
-            .await;
+            .await
+            .is_err()
+        {
+            ctx.log("Falha ao remover partes do envio interrompido".into());
+        }
     }
-    ctx.untrack(&st.track_id);
 }
 
 async fn tratar_put(ctx: &DriveContext, req: Request<Body>, caminho: &str) -> Response<Body> {
@@ -827,19 +902,53 @@ async fn tratar_put(ctx: &DriveContext, req: Request<Body>, caminho: &str) -> Re
         Err(e) => return resposta_simples(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     let mut st = EstadoPut::novo(ctx, caminho, total, chave, canal_ref);
-    if let Err(e) = consumir_stream_put(ctx, &mut st, req.into_body()).await {
+    let inicio = Instant::now();
+    let resultado = {
+        let mut intervalo = tokio::time::interval(Duration::from_secs(1));
+        let medidas = st.medidas.clone();
+        let id = st.track_id.clone();
+        let futuro = consumir_stream_put(ctx, &mut st, req.into_body());
+        tokio::pin!(futuro);
+        loop {
+            tokio::select! {
+                r = &mut futuro => break r,
+                _ = intervalo.tick() => {
+                    if matches!(ctx.storage, StorageBackend::Telegram(_)) {
+                        ctx.atualizar_progresso(&id, medidas.lock().unwrap().bytes);
+                    }
+                }
+            }
+        }
+    };
+    ctx.log(st.medidas.lock().unwrap().resumo(inicio.elapsed()));
+    let mut idx = ctx.indice.lock().await;
+    // Serialize cancellation with commit. Keep the previous version until all parts succeeded.
+    ctx.untrack(&st.track_id);
+    if st.cancelado.load(Ordering::Acquire) {
+        drop(idx);
+        // rclone may issue DELETE as cleanup after a failed replacement.
+        ctx.bloqueados
+            .lock()
+            .unwrap()
+            .insert(caminho.into(), Instant::now() + Duration::from_secs(30));
+        desfazer_put(ctx, &mut st).await;
+        return resposta_simples(StatusCode::FORBIDDEN, "Envio cancelado");
+    }
+    if let Err(e) = resultado {
+        drop(idx);
         desfazer_put(ctx, &mut st).await;
         return resposta_simples(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
-    ctx.untrack(&st.track_id);
     let size: u64 = st.partes.iter().map(|p| p.size).sum();
-    let antigas = {
-        let mut idx = ctx.indice.lock().await;
-        match idx.put_file(caminho, size, st.partes, None) {
-            Ok(old) => old,
-            Err(e) => return erro_indice_para_http(&e),
+    let antigas = match idx.put_file(caminho, size, st.partes.clone(), None) {
+        Ok(old) => old,
+        Err(e) => {
+            drop(idx);
+            desfazer_put(ctx, &mut st).await;
+            return erro_indice_para_http(&e);
         }
     };
+    drop(idx);
     let _ = ctx.eventos_tx.send(EventoDrive::IndiceAlterado);
     ctx.log(format!(
         "Enviado ao Telegram: {caminho} ({size} bytes{})",
@@ -1097,6 +1206,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelar_substituicao_no_meio_preserva_antigo() -> Result<(), String> {
+        let (mut srv, mem) = iniciar_servidor_teste(4, false).await?;
+        let auth = [("Authorization", "Bearer tok-secreto")];
+        assert_eq!(http_req(srv.port, "PUT", "/x", &auth, b"old").await?.0, 201);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        let ctx = srv.ctx.clone();
+        let req = Request::new(Body::from_stream(ReceiverStream::new(rx)));
+        let task = tokio::spawn(async move { tratar_put(&ctx, req, "/x").await });
+        tx.send(Ok(Bytes::from_static(b"abcdef"))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while mem.total_mensagens() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = srv.ativas()[0].id.clone();
+        srv.ctx.cancelar(Some(&id));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        drop(tx);
+        assert_eq!(mem.total_mensagens(), 1);
+        for m in ["PUT", "DELETE"] {
+            assert_eq!(http_req(srv.port, m, "/x", &auth, b"").await?.0, 403);
+        }
+        assert_eq!(http_req(srv.port, "GET", "/x", &auth, b"").await?.2, b"old");
+        srv.encerrar().await;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn dois_documentos_reais_em_servidor_falso() -> Result<(), String> {
+        let (mut srv, mem) = iniciar_servidor_teste(PART_SIZE, false).await?;
+        let bloco = Bytes::from(vec![42; 1024 * 1024]);
+        let stream = futures_util::stream::iter(
+            (0..1901).map(move |_| Ok::<_, std::io::Error>(bloco.clone())),
+        );
+        let req = Request::builder()
+            .header(header::CONTENT_LENGTH, PART_SIZE + 1024 * 1024)
+            .body(Body::from_stream(stream))
+            .unwrap();
+        assert_eq!(tratar_put(&srv.ctx, req, "/grande").await.status(), 201);
+        assert_eq!(mem.total_mensagens(), 2);
+        let partes = srv
+            .ctx
+            .indice
+            .lock()
+            .await
+            .get("/grande")
+            .unwrap()
+            .parts
+            .clone()
+            .unwrap();
+        assert_eq!((partes[0].size, partes[1].size), (PART_SIZE, 1024 * 1024));
+        srv.encerrar().await;
+        Ok(())
+    }
+    #[tokio::test]
     async fn webdav_fluxo_completo_multipart_cifrado_range_move_delete() -> Result<(), String> {
         let (mut srv, mem) = iniciar_servidor_teste(50, true).await?;
         let auth = [("Authorization", "Bearer tok-secreto")];
@@ -1258,6 +1430,61 @@ mod tests {
         assert_eq!(corpo, dados);
 
         srv.encerrar().await;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "Requires rclone, FUSE and an isolated writable mount"]
+    async fn fuse_substituicao_cancelada() -> Result<(), String> {
+        use crate::mount::{Mounter, OpcoesMontagem};
+        use std::io::Write;
+        let (mut srv, mem) = iniciar_servidor_teste(1024 * 1024, false).await?;
+        let base = std::env::temp_dir().join(format!("teste fuse {}", rand::random::<u64>()));
+        let alvo = base.join("unidade teste");
+        let mut m = Mounter::novo(None, base.join("cache vazio"));
+        m.mount(OpcoesMontagem {
+            letter: alvo.display().to_string(),
+            port: srv.port,
+            token: "tok-secreto".into(),
+            label: "prova".into(),
+            cache_size_gb: 1,
+            com_cache: false,
+        })
+        .await?;
+        let nome = alvo.join("teste.bin");
+        std::fs::write(&nome, b"old").unwrap();
+        let nome2 = nome.clone();
+        let escrita = tokio::task::spawn_blocking(move || {
+            let mut out = std::fs::File::create(nome2).unwrap();
+            let bloco = vec![32; 1024 * 1024];
+            for _ in 0..64 {
+                if out.write_all(&bloco).is_err() {
+                    break;
+                }
+            }
+        });
+        let iniciou = tokio::time::timeout(Duration::from_secs(10), async {
+            while mem.total_mensagens() < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let em_fluxo = srv
+            .ativas()
+            .iter()
+            .any(|a| a.kind == "enviando" && a.total == 0);
+        srv.ctx.cancelar(None);
+        escrita.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let final_bytes = std::fs::read(&nome);
+        m.unmount().await?;
+        srv.encerrar().await;
+        std::fs::remove_dir_all(base).map_err(|e| e.to_string())?;
+        assert!(iniciou && em_fluxo);
+        assert_eq!(mem.total_mensagens(), 1);
+        assert_eq!(final_bytes.unwrap(), b"old");
         Ok(())
     }
 }

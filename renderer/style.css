@@ -956,3 +956,5 @@ details summary { cursor: pointer; color: var(--accent); font-size: 13px; margin
 #clForm label { flex-direction: row; align-items: center; }
 #clNome, #clTarget { flex: 1; }
 #clForm .cl-pauses { justify-content: space-between; }
+.item .ritmo { grid-column: 1 / -1; color: var(--suave); }
+.atividade > button { align-self: flex-end; }

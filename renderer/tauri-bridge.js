@@ -1,4 +1,5 @@
 const _ID_CMDS = {
+  cancelarEnvio: "cancelar_envio",
   chatsClone: "chats_clone", clonar: "clonar", controlarClone: "controlar_clone",
   estado: "estado", enviarCodigo: "enviar_codigo", entrar: "entrar", senha: "senha",
   qrIniciar: "qr_iniciar", qrCancelar: "qr_cancelar", pararReconexao: "parar_reconexao",

@@ -231,7 +231,14 @@ pub fn montar_args_rclone(
         mount_target,
         format!("--webdav-url=http://127.0.0.1:{}/", opts.port),
         format!("--webdav-bearer-token={}", opts.token),
-        "--webdav-vendor=other".to_string(),
+        // rclone 1.60 disables PutStream for "other" and spools unknown-length
+        // writes to a temporary file even when --vfs-cache-mode=off.
+        if opts.com_cache {
+            "--webdav-vendor=other"
+        } else {
+            "--webdav-vendor=owncloud"
+        }
+        .to_string(),
     ];
     if opts.com_cache {
         args.push("--vfs-cache-mode=full".to_string());
@@ -888,6 +895,11 @@ mod tests {
             montar_args_rclone(&opts, Path::new("/tmp/c"), Path::new("/tmp/e.conf"), true);
         assert!(args_linux.contains(&"--dir-cache-time=2s".to_string()));
         assert!(args_linux.contains(&"--vfs-cache-mode=off".to_string()));
+        assert!(args_linux.contains(&"--webdav-vendor=owncloud".to_string()));
+        assert!(
+            montar_args_rclone(&opts, Path::new("C:/c"), Path::new("C:/e.conf"), false)
+                .contains(&"--webdav-vendor=owncloud".to_string())
+        );
         assert!(!args_linux.iter().any(|a| a.starts_with("--volname=")));
 
         let opts_win = OpcoesMontagem {

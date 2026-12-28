@@ -5,6 +5,33 @@ $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).versi
 $root = Join-Path $env:RUNNER_TEMP "InfinityDisk upgrade"
 if (!$Fixture) {
     if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Login tests require a disposable Windows runner' }
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class AppWindow {
+  delegate bool Callback(IntPtr h, IntPtr param);
+  [DllImport("user32.dll")] static extern bool EnumWindows(Callback fn, IntPtr arg);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint process);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder title, int n);
+  public static bool Visible(int pid) {
+    bool found = false;
+    EnumWindows((h,arg) => {
+      uint owner;
+      GetWindowThreadProcessId(h, out owner);
+      if (pid == owner && IsWindowVisible(h)) {
+        var title = new StringBuilder(256);
+        GetWindowText(h, title, 256);
+        Console.WriteLine("PID {0} visible title [{1}]",pid,title);
+        if (title.ToString() == "InfinityDisk") found = true;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+'@
     $baseline = Join-Path $env:RUNNER_TEMP 'baseline.exe'
     Invoke-WebRequest 'https://github.com/Palluss/InfinityDisk/releases/download/v0.12.2/InfinityDisk_0.12.2_x64-setup.exe' -OutFile $baseline
     if ((Get-FileHash $baseline).Hash -ne 'a4b86595ac6a67ba4183b540576e1128ee1528627a38390d0158c0c4e0394bcb') {
@@ -20,7 +47,7 @@ if (!$Fixture) {
     try {
         Start-Sleep 6
         $child.Refresh()
-        if ($child.HasExited -or $child.MainWindowHandle -eq 0) { throw 'Cannot reproduce visible window on 0.12.2' }
+        if ($child.HasExited -or ![AppWindow]::Visible($child.Id)) { throw 'Cannot reproduce visible window on 0.12.2' }
         Write-Host 'Reproduced visible 0.12.2 window with --oculto'
     } finally { if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() } }
 }
@@ -77,7 +104,12 @@ if (!$Fixture) {
     try {
         Start-Sleep 6
         $child.Refresh()
-        if ($child.HasExited -or $child.MainWindowHandle -ne 0) { throw 'Hidden login failed' }
+        if ($child.HasExited) { throw "Hidden login exited with code $($child.ExitCode)" }
+        if ([AppWindow]::Visible($child.Id)) { throw 'InfinityDisk visible on hidden login' }
+        $open = Start-Process $exe -PassThru
+        if (!$open.WaitForExit(10000)) { throw 'Second instance remained open' }
+        Start-Sleep 2
+        if (![AppWindow]::Visible($child.Id)) { throw 'Manual activation did not reveal window' }
     } finally { if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() } }
     '{"autoStart":false,"autoMount":false}' | Set-Content "$cfg\config.json"
     $child = Start-Process $exe -ArgumentList '--oculto' -PassThru

@@ -537,6 +537,8 @@ pub fn run() {
             let bandeja = criar_bandeja(app.handle());
             if !oculto || bandeja.is_err() {
                 mostrar_janela(app.handle());
+            } else if let Some(win) = app.get_webview_window("main") {
+                win.hide()?;
             }
             iniciar_tarefas_fundo(Arc::clone(&eng_setup), app.handle().clone());
             Ok(())

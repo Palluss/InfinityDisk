@@ -2839,7 +2839,7 @@ impl EnvioTelegram {
         total: i32,
     ) -> Result<(), String> {
         let controle = self.controle.clone();
-        let permiso = controle
+        let permissao = controle
             .blocos
             .clone()
             .acquire_owned()
@@ -2850,7 +2850,7 @@ impl EnvioTelegram {
         let file_id = self.file_id;
         let cancel = Arc::clone(&self.cancelado);
         self.voando.spawn(async move {
-            let _bloco = permiso;
+            let _bloco = permissao;
             let tam = bytes.len();
             for tentativa in 0..MAX_TENTATIVAS_REDE {
                 if cancel.load(Ordering::Acquire) {
@@ -2986,9 +2986,7 @@ impl EnvioTelegram {
         self.grande = Some(eh_grande);
         self.despejar(true).await?;
         if self.tamanho_conhecido.is_none() && !self.pendente.is_empty() {
-            while let Some(res) = self.voando.join_next().await {
-                let _ = res.map_err(|e| format!("Task de envio falhou: {e}"))??;
-            }
+            upload::aguardar(&mut self.voando).await?;
             let total = self.idx.saturating_add(1);
             let bloco = std::mem::take(&mut self.pendente);
             self.disparar_parte(
@@ -3000,9 +2998,7 @@ impl EnvioTelegram {
             .await?;
             self.idx = total;
         }
-        while let Some(res) = self.voando.join_next().await {
-            let _ = res.map_err(|e| format!("Task de envio falhou: {e}"))??;
-        }
+        upload::aguardar(&mut self.voando).await?;
         if let Some(esperado) = self.tamanho_conhecido {
             if self.recebido != esperado {
                 return Err(format!(

@@ -228,3 +228,56 @@ fn aumenta_limita_e_recua() {
     assert!(j.ate >= t + Duration::from_secs(125));
     assert_eq!((j.limite, j.conexoes), (6, 1));
 }
+
+pub(super) async fn aguardar(voando: &mut JoinSet<Result<usize, String>>) -> Result<(), String> {
+    while let Some(res) = voando.join_next().await {
+        res.map_err(|e| format!("Task de envio falhou: {e}"))??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmacoes_fora_de_ordem() {
+    let mut tarefas = JoinSet::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut liberadores = Vec::new();
+    for parte in 0..3 {
+        let (liberar, aguardar) = tokio::sync::oneshot::channel::<()>();
+        liberadores.push(liberar);
+        let tx = tx.clone();
+        tarefas.spawn(async move {
+            aguardar.await.unwrap();
+            tx.send(parte).unwrap();
+            Ok(UP_PARTE)
+        });
+    }
+    for parte in [2, 1, 0] {
+        liberadores.pop().unwrap().send(()).unwrap();
+        assert_eq!(rx.recv().await, Some(parte));
+    }
+    aguardar(&mut tarefas).await.unwrap();
+    tarefas.spawn(async { Err("Parte recusada".into()) });
+    assert!(aguardar(&mut tarefas).await.is_err());
+}
+#[test]
+fn espera_separada_sem_autosleep() {
+    let ctrl = Controle::novo(Arc::new(JsonSession::nova()), 1);
+    let stats = Mutex::new(Medidas::default());
+    for (nome, duracao) in [("FLOOD_WAIT", 2), ("FLOOD_PREMIUM_WAIT", 95)] {
+        let erro = grammers_mtsender::RpcError {
+            code: 420,
+            value: Some(duracao),
+            name: nome.into(),
+            caused_by: Some(tl::functions::upload::SaveFilePart::CONSTRUCTOR_ID),
+        };
+        ctrl.flood(&erro, &stats);
+        let ctx = RetryContext {
+            fail_count: std::num::NonZeroU32::MIN,
+            slept_so_far: Duration::ZERO,
+            error: InvocationError::Rpc(erro),
+        };
+        assert!(Politica::default().should_retry(&ctx).is_break());
+    }
+    assert_eq!(stats.lock().unwrap().flood, [(1, 2), (1, 95)]);
+    assert!(ctrl.espera() >= 94);
+}

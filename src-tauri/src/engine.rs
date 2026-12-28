@@ -346,6 +346,10 @@ fn winfsp_msi_padrao() -> Option<PathBuf> {
     .find(|c| c.exists())
 }
 
+fn deve_montar(preferencia: Option<bool>, restaurar_atualizacao: bool) -> bool {
+    preferencia.unwrap_or(true) || restaurar_atualizacao
+}
+
 impl Engine {
     /// Cria o motor carregando `config.json` e `infinitydisk-indice.json` do disco.
     #[must_use]
@@ -425,12 +429,12 @@ impl Engine {
         self.emitir_estado().await;
     }
 
-    /// Emite o snapshot `EstadoRenderer` no evento Tauri `estado`.
     pub(crate) async fn cancelar_envio(&self, id: Option<&str>) {
         if let Some(s) = &self.rt.lock().await.server {
             s.ctx.cancelar(id);
         }
     }
+    /// Emite o snapshot `EstadoRenderer` no evento Tauri `estado`.
     pub async fn emitir_estado(&self) {
         let st = self.estado().await;
         let handle = self.rt.lock().await.app_handle.clone();
@@ -774,26 +778,17 @@ impl Engine {
     }
 
     async fn after_login(self: &Arc<Self>) -> Result<(), String> {
-        let (tg, saved_ch, auto_mount) = {
+        let (tg, saved_ch) = {
             let rt = self.rt.lock().await;
             let tg = rt
                 .tg
                 .clone()
                 .ok_or_else(|| "Cliente Telegram indisponivel.".to_string())?;
-            (
-                tg,
-                rt.config.channel.clone(),
-                rt.config.auto_mount.unwrap_or(true),
-            )
+            (tg, rt.config.channel.clone())
         };
         let sess_json = tg.exportar_sessao()?;
         let user = tg.me().await?;
-        let nome_exib = if user.name.is_empty() {
-            user.phone.clone()
-        } else {
-            user.name.clone()
-        };
-        self.log(format!("Conectado como {nome_exib}")).await;
+        self.log("Conectado ao Telegram.").await;
         let (canal, criado) = tg.ensure_channel(saved_ch.as_ref()).await?;
         self.log(format!(
             "{}: {}",
@@ -827,13 +822,14 @@ impl Engine {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let _ = eng_pastas.ciclo_pastas_rapido().await;
         });
+        let auto_mount = self.rt.lock().await.config.auto_mount;
         let restaurar = self.marcador_montagem();
         let pos_update =
             cfg!(windows) && restaurar.is_file() && !std::env::args_os().any(|a| a == "--oculto");
         if cfg!(windows) && restaurar.is_file() && !pos_update {
             let _ = std::fs::remove_file(&restaurar);
         }
-        if auto_mount || pos_update {
+        if deve_montar(auto_mount, pos_update) {
             let eng = Arc::clone(self);
             tokio::spawn(async move {
                 if eng.mount(None).await.is_ok() && cfg!(windows) {
@@ -2327,6 +2323,13 @@ fn aplicar_opcoes_em_runtime(
 mod tests {
     use super::*;
     use crate::telegram::MemoriaStorage;
+    #[test]
+    fn montagem_no_login_e_apos_atualizacao() {
+        assert!(deve_montar(None, false));
+        assert!(deve_montar(Some(true), false));
+        assert!(!deve_montar(Some(false), false));
+        assert!(deve_montar(Some(false), true));
+    }
 
     #[tokio::test]
     async fn engine_opcoes_cifra_e_ciclo_vida_limpo() -> Result<(), String> {

@@ -77,6 +77,7 @@ pub struct DriveContext {
     pub cifrar_envios: Arc<AtomicBool>,
     pub ativas: Arc<Mutex<HashMap<String, AtividadeTransferencia>>>,
     bloqueados: Arc<Mutex<HashMap<String, Instant>>>,
+    fluxos: Arc<tokio::sync::Semaphore>,
     ultimo_evento_ms: Arc<AtomicU64>,
     pub eventos_tx: mpsc::UnboundedSender<EventoDrive>,
 }
@@ -183,6 +184,7 @@ impl DriveContext {
             cifrar_envios,
             ativas: Arc::new(Mutex::new(HashMap::new())),
             bloqueados: Default::default(),
+            fluxos: Arc::new(tokio::sync::Semaphore::new(4)),
             ultimo_evento_ms: Arc::new(AtomicU64::new(0)),
             eventos_tx,
         }
@@ -803,8 +805,23 @@ async fn consumir_stream_put(
     st: &mut EstadoPut,
     body: Body,
 ) -> Result<(), String> {
+    // Unknown-length PUTs can buffer up to 10 MiB before Telegram selects the file type.
+    let cancelado = st.cancelado.clone();
+    let cancelar = async {
+        while !cancelado.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::pin!(cancelar);
+    let _fluxo = tokio::select! {
+      permit=ctx.fluxos.acquire()=>permit.map_err(|e|e.to_string())?,
+      _=&mut cancelar=>return Err("Envio cancelado".into()),
+    };
     let mut stream = body.into_data_stream();
-    while let Some(item) = stream.next().await {
+    while let Some(item) = tokio::select! {
+       item=stream.next()=>item,
+       _=&mut cancelar=>return Err("Envio cancelado".into()),
+    } {
         if st.cancelado.load(Ordering::Acquire) {
             return Err("Envio cancelado".into());
         }
@@ -894,8 +911,12 @@ async fn tratar_put(ctx: &DriveContext, req: Request<Body>, caminho: &str) -> Re
         tokio::pin!(futuro);
         loop {
             tokio::select! {
-            r=&mut futuro=>break r,
-            _=intervalo.tick()=>{if matches!(ctx.storage,StorageBackend::Telegram(_)){ctx.atualizar_progresso(&id,medidas.lock().unwrap().bytes);}}
+                r = &mut futuro => break r,
+                _ = intervalo.tick() => {
+                    if matches!(ctx.storage, StorageBackend::Telegram(_)) {
+                        ctx.atualizar_progresso(&id, medidas.lock().unwrap().bytes);
+                    }
+                }
             }
         }
     };
@@ -1203,8 +1224,15 @@ mod tests {
         .unwrap();
         let id = srv.ativas()[0].id.clone();
         srv.ctx.cancelar(Some(&id));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         drop(tx);
-        assert_eq!(task.await.unwrap().status(), StatusCode::FORBIDDEN);
         assert_eq!(mem.total_mensagens(), 1);
         for m in ["PUT", "DELETE"] {
             assert_eq!(http_req(srv.port, m, "/x", &auth, b"").await?.0, 403);

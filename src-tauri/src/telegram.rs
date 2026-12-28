@@ -3,6 +3,7 @@
 //! para testes ponta a ponta.
 
 pub(crate) mod clonador;
+pub(crate) mod upload;
 
 use crate::cifra::{aplicar_ctr, aplicar_ctr_em_lugar, novo_cifrador, CifradorFluxo};
 use crate::config::CanalConfig;
@@ -43,7 +44,7 @@ pub const INDEX_FILE_NAME: &str = "infinitydisk-indice.json";
 pub const CHUNK_DOWNLOAD: u64 = 512 * 1024;
 pub const UP_PARTE: usize = 512 * 1024;
 pub const UP_GRANDE: u64 = 10 * 1024 * 1024;
-const UP_PARALELO: usize = 6;
+
 const DOWN_PARALELO: usize = 4;
 const THUMB_PARALELO: usize = 4;
 const MAX_THUMB_BYTES_DIRETO: u64 = 6 * 1024 * 1024;
@@ -653,6 +654,7 @@ struct PoolAtivo {
 impl PoolAtivo {
     fn iniciar(session: &Arc<JsonSession>, api_id: i32, login_token_notify: &Arc<Notify>) -> Self {
         let params = ConnectionParams {
+            retry_policy: Box::<upload::Politica>::default(),
             device_model: "InfinityDisk".to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             ..ConnectionParams::default()
@@ -692,6 +694,7 @@ impl PoolAtivo {
 
 /// Cliente `MTProto` real baseado na familia `grammers`, com supervisao automatica do `SenderPoolRunner`.
 pub struct TelegramStorage {
+    controle: Arc<upload::Controle>,
     api_id: i32,
     api_hash: String,
     session: Arc<JsonSession>,
@@ -739,6 +742,7 @@ impl TelegramStorage {
         Ok(Self {
             api_id,
             api_hash,
+            controle: Arc::new(upload::Controle::novo(session.clone(), api_id)),
             session,
             pool: RwLock::new(pool),
             encerrado: AtomicBool::new(false),
@@ -1188,6 +1192,7 @@ impl TelegramStorage {
     /// Fecha todas as conexoes e tarefas de fundo de forma definitiva.
     pub fn disconnect(&self) {
         self.encerrado.store(true, Ordering::Release);
+        self.controle.fechar();
         if let Ok(g) = self.pool.read() {
             g.encerrar();
         }
@@ -2040,6 +2045,7 @@ impl TelegramStorage {
         let bytes = serde_json::to_vec(json)
             .map_err(|e| format!("Falha ao serializar backup do indice: {e}"))?;
         let mut envio = EnvioTelegram::novo(
+            self.controle.clone(),
             self.client_ativo(),
             self.input_peer_de(None)?,
             INDEX_FILE_NAME.to_string(),
@@ -2727,6 +2733,8 @@ fn extrair_info_documento(
 // ---------- Envio em fluxo para o Telegram (partes de 512 KiB em paralelo) ----------
 
 pub struct EnvioTelegram {
+    controle: Arc<upload::Controle>,
+    medidas: Arc<Mutex<upload::Medidas>>,
     client: Client,
     peer: tl::enums::InputPeer,
     nome: String,
@@ -2744,6 +2752,7 @@ pub struct EnvioTelegram {
 
 impl EnvioTelegram {
     fn novo(
+        controle: Arc<upload::Controle>,
         client: Client,
         peer: tl::enums::InputPeer,
         nome: String,
@@ -2759,6 +2768,8 @@ impl EnvioTelegram {
             i32::try_from(p).unwrap_or(i32::MAX)
         });
         Self {
+            controle,
+            medidas: Default::default(),
             client,
             peer,
             nome,
@@ -2806,29 +2817,47 @@ impl EnvioTelegram {
             if !enviar_agora {
                 break;
             }
-            while self.voando.len() >= UP_PARALELO {
+            while self.voando.len() >= upload::MAX {
                 if let Some(res) = self.voando.join_next().await {
                     let _ = res.map_err(|e| format!("Task de envio abortada: {e}"))??;
                 }
             }
             let take = self.pendente.len().min(UP_PARTE);
             let bloco: Vec<u8> = self.pendente.drain(..take).collect();
-            self.disparar_parte(self.idx, bloco, eh_grande, self.total_conhecido);
+            self.disparar_parte(self.idx, bloco, eh_grande, self.total_conhecido)
+                .await?;
             self.idx = self.idx.saturating_add(1);
         }
         Ok(())
     }
 
-    fn disparar_parte(&mut self, part_idx: i32, bytes: Vec<u8>, grande: bool, total: i32) {
-        let client = self.client.clone();
+    async fn disparar_parte(
+        &mut self,
+        part_idx: i32,
+        bytes: Vec<u8>,
+        grande: bool,
+        total: i32,
+    ) -> Result<(), String> {
+        let controle = self.controle.clone();
+        let permiso = controle
+            .blocos
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| e.to_string())?;
+        let medidas = self.medidas.clone();
+        let principal = self.client.clone();
         let file_id = self.file_id;
         let cancel = Arc::clone(&self.cancelado);
         self.voando.spawn(async move {
+            let _bloco = permiso;
             let tam = bytes.len();
             for tentativa in 0..MAX_TENTATIVAS_REDE {
                 if cancel.load(Ordering::Acquire) {
                     return Err("Envio cancelado.".to_string());
                 }
+                let (vaga, client, extra) = controle.vaga(&principal, &cancel).await?;
+                let inicio = Instant::now();
                 let res = if grande {
                     timeout(
                         Duration::from_secs(TIMEOUT_RPC_SEG),
@@ -2851,16 +2880,39 @@ impl EnvioTelegram {
                     )
                     .await
                 };
+                if extra
+                    && !matches!(
+                        &res,
+                        Ok(Ok(true))
+                            | Ok(Err(InvocationError::Rpc(grammers_mtsender::RpcError {
+                                code: 420,
+                                ..
+                            })))
+                    )
+                {
+                    controle.falha();
+                }
+                if let Ok(Err(InvocationError::Rpc(e))) = &res {
+                    if e.code == 420 {
+                        controle.flood(e, &medidas);
+                    }
+                }
+                drop(vaga);
                 match res {
-                    Ok(Ok(true)) => return Ok(tam),
+                    Ok(Ok(true)) => {
+                        controle.sucesso(tam);
+                        let mut m = medidas.lock().unwrap();
+                        m.bytes += tam as u64;
+                        m.ms.push(inicio.elapsed().as_millis() as u64);
+                        return Ok(tam);
+                    }
                     Ok(Ok(false)) => {
                         if tentativa + 1 >= MAX_TENTATIVAS_REDE {
                             return Err("Telegram recusou gravar parte do arquivo.".to_string());
                         }
                     }
                     Ok(Err(InvocationError::Rpc(rpc))) if rpc.code == 420 => {
-                        let espera = u64::from(rpc.value.unwrap_or(2)).min(60);
-                        tokio::time::sleep(Duration::from_secs(espera)).await;
+                        continue;
                     }
                     Ok(Err(e)) => {
                         if tentativa + 1 >= MAX_TENTATIVAS_REDE {
@@ -2877,6 +2929,7 @@ impl EnvioTelegram {
             }
             Err("Falha ao enviar parte ao Telegram.".to_string())
         });
+        Ok(())
     }
 
     fn montar_send_media(
@@ -2943,7 +2996,8 @@ impl EnvioTelegram {
                 bloco,
                 eh_grande,
                 if eh_grande { total } else { -1 },
-            );
+            )
+            .await?;
             self.idx = total;
         }
         while let Some(res) = self.voando.join_next().await {
@@ -2976,10 +3030,27 @@ impl EnvioTelegram {
             })
         };
         let req = self.montar_send_media(input_file, caption);
-        let upd = timeout(Duration::from_secs(60), self.client.invoke(&req))
-            .await
-            .map_err(|_| "Tempo esgotado ao publicar documento no Telegram.".to_string())?
-            .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
+        let upd = loop {
+            while self.controle.espera() > 0 {
+                if self.cancelado.load(Ordering::Acquire) {
+                    return Err("Envio cancelado".into());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if self.cancelado.load(Ordering::Acquire) {
+                return Err("Envio cancelado".into());
+            }
+            match timeout(Duration::from_secs(60), self.client.invoke(&req))
+                .await
+                .map_err(|_| "Tempo esgotado ao publicar documento no Telegram.")?
+            {
+                Ok(upd) => break upd,
+                Err(InvocationError::Rpc(e)) if e.code == 420 => {
+                    self.controle.flood(&e, &self.medidas)
+                }
+                Err(e) => return Err(traduzir_erro_tg(&e.to_string())),
+            }
+        };
         let msg_id = extrair_msg_id_enviado(&upd)
             .ok_or_else(|| "Nao foi possivel identificar o ID da mensagem enviada.".to_string())?;
         Ok(ResultadoEnvio {
@@ -3198,6 +3269,17 @@ pub enum EnvioFluxo {
 }
 
 impl EnvioFluxo {
+    pub(crate) fn acompanhar(
+        &mut self,
+        cancelado: Arc<AtomicBool>,
+        medidas: Arc<Mutex<upload::Medidas>>,
+    ) {
+        if let Self::Telegram(t) = self {
+            t.cancelado = cancelado;
+            t.medidas = medidas;
+        }
+    }
+
     /// Escreve um trecho de bytes no envio em andamento.
     ///
     /// # Errors
@@ -3237,6 +3319,13 @@ pub enum StorageBackend {
 }
 
 impl StorageBackend {
+    pub(crate) fn espera(&self) -> u64 {
+        match self {
+            Self::Telegram(t) => t.controle.espera(),
+            _ => 0,
+        }
+    }
+
     /// Inicia um envio em fluxo (opcionalmente cifrado com AES-256-CTR).
     ///
     /// # Errors
@@ -3252,6 +3341,7 @@ impl StorageBackend {
             Self::Telegram(tg) => {
                 let peer = tg.input_peer_de(chat_ref.as_ref())?;
                 Ok(EnvioFluxo::Telegram(EnvioTelegram::novo(
+                    tg.controle.clone(),
                     tg.client_ativo(),
                     peer,
                     nome,

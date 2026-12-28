@@ -426,6 +426,11 @@ impl Engine {
     }
 
     /// Emite o snapshot `EstadoRenderer` no evento Tauri `estado`.
+    pub(crate) async fn cancelar_envio(&self, id: Option<&str>) {
+        if let Some(s) = &self.rt.lock().await.server {
+            s.ctx.cancelar(id);
+        }
+    }
     pub async fn emitir_estado(&self) {
         let st = self.estado().await;
         let handle = self.rt.lock().await.app_handle.clone();

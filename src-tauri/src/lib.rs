@@ -85,6 +85,11 @@ async fn qr_iniciar(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn cancelar_envio(state: State<'_, AppState>, payload: Option<String>) -> Result<(), String> {
+    state.engine.cancelar_envio(payload.as_deref()).await;
+    Ok(())
+}
+#[tauri::command]
 async fn qr_cancelar(state: State<'_, AppState>) -> Result<bool, String> {
     state.engine.cancel_qr().await;
     Ok(true)
@@ -552,6 +557,7 @@ pub fn run() {
             entrar,
             senha,
             qr_iniciar,
+            cancelar_envio,
             qr_cancelar,
             parar_reconexao,
             limpar_previas,

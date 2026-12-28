@@ -45,7 +45,7 @@ pub const CHUNK_DOWNLOAD: u64 = 512 * 1024;
 pub const UP_PARTE: usize = 512 * 1024;
 pub const UP_GRANDE: u64 = 10 * 1024 * 1024;
 
-const DOWN_PARALELO: usize = 4;
+pub(crate) const DOWN_PARALELO: usize = 4;
 const THUMB_PARALELO: usize = 4;
 const MAX_THUMB_BYTES_DIRETO: u64 = 6 * 1024 * 1024;
 const MAX_THUMB_MEM_ITENS: usize = 200;
@@ -710,6 +710,7 @@ pub struct TelegramStorage {
     thumb_dir: RwLock<Option<PathBuf>>,
     thumb_mem: Mutex<HashMap<String, (String, Vec<u8>)>>,
     thumb_sem: Arc<Semaphore>,
+    pausa_leitura: Mutex<Instant>,
 }
 
 impl TelegramStorage {
@@ -756,6 +757,7 @@ impl TelegramStorage {
             thumb_dir: RwLock::new(thumb_dir),
             thumb_mem: Mutex::new(HashMap::new()),
             thumb_sem: Arc::new(Semaphore::new(THUMB_PARALELO)),
+            pausa_leitura: Mutex::new(Instant::now()),
         })
     }
 
@@ -1725,61 +1727,53 @@ impl TelegramStorage {
             return Ok(Vec::new());
         }
         let chave = self.chave_para_parte(part)?;
-        let primeiro = (start / CHUNK_DOWNLOAD) * CHUNK_DOWNLOAD;
-        let mut offsets = Vec::new();
-        let mut off = primeiro;
-        while off <= end {
-            if offsets.len() >= 8192 {
-                return Err("Leitura excedeu teto maximo de blocos por requisicao.".to_string());
+        if start / CHUNK_DOWNLOAD == end / CHUNK_DOWNLOAD {
+            let offset = start / CHUNK_DOWNLOAD * CHUNK_DOWNLOAD;
+            let mut bruto = self.ler_bloco_com_cache(part, offset).await?;
+            if let (Some(iv), Some(k)) = (&part.cx, chave) {
+                aplicar_ctr_em_lugar(&k, iv, offset, &mut bruto)?;
             }
-            offsets.push(off);
-            off = off.saturating_add(CHUNK_DOWNLOAD);
+            bruto.truncate((end - offset + 1) as usize);
+            bruto.drain(..((start - offset) as usize).min(bruto.len()));
+            return Ok(bruto);
+        }
+        let primeiro = start / CHUNK_DOWNLOAD;
+        let ultimo = end / CHUNK_DOWNLOAD;
+        if ultimo - primeiro >= 8192 {
+            return Err("Leitura excedeu teto maximo de blocos por requisicao.".to_string());
         }
         let len_esperado = usize::try_from(end - start + 1)
             .map_err(|_| "Intervalo de leitura muito grande.".to_string())?;
         let mut saida = Vec::with_capacity(len_esperado);
-        for lote in offsets.chunks(DOWN_PARALELO) {
-            let blocos = self.ler_lote_blocos(part, lote).await?;
-            for (offset, mut bruto) in blocos {
-                if bruto.is_empty() {
-                    return Ok(saida);
-                }
-                if let (Some(iv), Some(k)) = (&part.cx, chave) {
-                    aplicar_ctr_em_lugar(&k, iv, offset, &mut bruto)?;
-                }
-                let s = usize::try_from(start.saturating_sub(offset)).unwrap_or(0);
-                let e_inc = usize::try_from((end - offset) + 1)
-                    .unwrap_or(bruto.len())
-                    .min(bruto.len());
-                if s < e_inc {
-                    saida.extend_from_slice(&bruto[s..e_inc]);
-                }
-                if (bruto.len() as u64) < CHUNK_DOWNLOAD {
-                    return Ok(saida);
-                }
+        use futures_util::StreamExt;
+        let mut blocos = futures_util::stream::iter(primeiro..=ultimo)
+            .map(|i| async move {
+                let offset = i * CHUNK_DOWNLOAD;
+                self.ler_bloco_com_cache(part, offset)
+                    .await
+                    .map(|b| (offset, b))
+            })
+            .buffered(DOWN_PARALELO);
+        while let Some(bloco) = blocos.next().await {
+            let (offset, mut bruto) = bloco?;
+            if bruto.is_empty() {
+                return Ok(saida);
+            }
+            if let (Some(iv), Some(k)) = (&part.cx, chave) {
+                aplicar_ctr_em_lugar(&k, iv, offset, &mut bruto)?;
+            }
+            let s = usize::try_from(start.saturating_sub(offset)).unwrap_or(0);
+            let e_inc = usize::try_from((end - offset) + 1)
+                .unwrap_or(bruto.len())
+                .min(bruto.len());
+            if s < e_inc {
+                saida.extend_from_slice(&bruto[s..e_inc]);
+            }
+            if (bruto.len() as u64) < CHUNK_DOWNLOAD {
+                return Ok(saida);
             }
         }
         Ok(saida)
-    }
-
-    async fn ler_lote_blocos(
-        &self,
-        part: &Parte,
-        offsets: &[u64],
-    ) -> Result<Vec<(u64, Vec<u8>)>, String> {
-        if offsets.len() == 1 {
-            let o = offsets[0];
-            let b = self.ler_bloco_com_cache(part, o).await?;
-            return Ok(vec![(o, b)]);
-        }
-        let mut resultados = Vec::with_capacity(offsets.len());
-        let futs = offsets.iter().map(|&o| async move {
-            Ok::<_, String>((o, self.ler_bloco_com_cache(part, o).await?))
-        });
-        for item in futures_util::future::try_join_all(futs).await? {
-            resultados.push(item);
-        }
-        Ok(resultados)
     }
 
     fn chave_para_parte(&self, part: &Parte) -> Result<Option<[u8; 32]>, String> {
@@ -1811,6 +1805,32 @@ impl TelegramStorage {
         Ok(buf)
     }
 
+    // O prazo e compartilhado por GetFile, inclusive miniaturas. Uma leitura
+    // cancelada nao pode apagar a pausa nem encurta-la pelo timeout da RPC.
+    async fn obter_arquivo(
+        &self,
+        dc: i32,
+        req: &tl::functions::upload::GetFile,
+        timeout_seg: u64,
+    ) -> Result<tl::enums::upload::File, InvocationError> {
+        loop {
+            let prazo = *self.pausa_leitura.lock().unwrap();
+            if prazo <= Instant::now() {
+                break;
+            }
+            tokio::time::sleep_until(prazo.into()).await;
+        }
+        let res = self.invocar_dc_resiliente(dc, req, timeout_seg).await;
+        if let Err(InvocationError::Rpc(e)) = &res {
+            if e.code == 420 {
+                let mut prazo = self.pausa_leitura.lock().unwrap();
+                *prazo = (*prazo)
+                    .max(Instant::now() + Duration::from_secs(u64::from(e.value.unwrap_or(2))));
+            }
+        }
+        res
+    }
+
     async fn baixar_bloco_tg(&self, part: &Parte, offset: u64) -> Result<Vec<u8>, String> {
         let mut dc_override: Option<i32> = None;
         let mut forcar_refresh = false;
@@ -1828,7 +1848,7 @@ impl TelegramStorage {
                 offset: offset_i64,
                 limit,
             };
-            match self.invocar_dc_resiliente(dc, &req, TIMEOUT_RPC_SEG).await {
+            match self.obter_arquivo(dc, &req, TIMEOUT_RPC_SEG).await {
                 Ok(tl::enums::upload::File::File(f)) => return Ok(f.bytes),
                 Ok(tl::enums::upload::File::CdnRedirect(_)) => {
                     return Err(
@@ -1844,10 +1864,7 @@ impl TelegramStorage {
                         dc_override = Some(novo_dc);
                     }
                 }
-                Err(InvocationError::Rpc(rpc)) if rpc.code == 420 => {
-                    let espera = u64::from(rpc.value.unwrap_or(2)).min(30);
-                    tokio::time::sleep(Duration::from_secs(espera)).await;
-                }
+                Err(InvocationError::Rpc(rpc)) if rpc.code == 420 => continue,
                 Err(e) => {
                     if tentativa + 1 >= MAX_TENTATIVAS_REDE {
                         return Err(traduzir_erro_tg(&e.to_string()));
@@ -1987,7 +2004,7 @@ impl TelegramStorage {
             offset: 0,
             limit: 512 * 1024,
         };
-        match self.invocar_dc_resiliente(dc_id, &req, 20).await {
+        match self.obter_arquivo(dc_id, &req, 20).await {
             Ok(tl::enums::upload::File::File(f)) => Ok(f.bytes),
             _ => Err("Miniatura nativa indisponivel.".to_string()),
         }
@@ -2839,12 +2856,11 @@ impl EnvioTelegram {
         total: i32,
     ) -> Result<(), String> {
         let controle = self.controle.clone();
-        let permissao = controle
-            .blocos
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut fila = Instant::now();
+        // Um unico bloco novo por produtor aguarda despacho. As RPCs seguem
+        // em paralelo e cada retry conserva sua permissao de memoria.
+        let permissao = controle.bloco(&self.cancelado).await?;
+        let mut primeira = Some(controle.vaga(&self.client, &self.cancelado, grande).await?);
         let medidas = self.medidas.clone();
         let principal = self.client.clone();
         let file_id = self.file_id;
@@ -2853,10 +2869,23 @@ impl EnvioTelegram {
             let _bloco = permissao;
             let tam = bytes.len();
             for tentativa in 0..MAX_TENTATIVAS_REDE {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("Envio cancelado.".to_string());
-                }
-                let (vaga, client, extra) = controle.vaga(&principal, &cancel).await?;
+                let (vaga, client) = loop {
+                    let reserva = match primeira.take() {
+                        Some(v) => v,
+                        None => controle.vaga(&principal, &cancel, grande).await?,
+                    };
+                    // Cancelamento ou FLOOD entre a reserva e o inicio da tarefa.
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Envio cancelado.".to_string());
+                    }
+                    if controle.espera() == 0 {
+                        break reserva;
+                    }
+                };
+                medidas
+                    .lock()
+                    .unwrap()
+                    .tentativa(fila.elapsed(), tentativa != 0);
                 let inicio = Instant::now();
                 let res = if grande {
                     timeout(
@@ -2880,32 +2909,25 @@ impl EnvioTelegram {
                     )
                     .await
                 };
-                if extra
-                    && !matches!(
-                        &res,
-                        Ok(Ok(true))
-                            | Ok(Err(InvocationError::Rpc(grammers_mtsender::RpcError {
-                                code: 420,
-                                ..
-                            })))
-                    )
-                {
-                    controle.falha();
+                let ack = inicio.elapsed();
+                if res.is_err() {
+                    medidas.lock().unwrap().timeout();
+                }
+                if !matches!(&res, Ok(Ok(true)) | Ok(Err(InvocationError::Rpc(_)))) {
+                    vaga.falha();
                 }
                 if let Ok(Err(InvocationError::Rpc(e))) = &res {
                     if e.code == 420 {
                         controle.flood(e, &medidas);
                     }
                 }
+                if matches!(res, Ok(Ok(true))) {
+                    vaga.sucesso(tam, ack, &medidas);
+                }
                 drop(vaga);
+                fila = Instant::now();
                 match res {
-                    Ok(Ok(true)) => {
-                        controle.sucesso(tam);
-                        let mut m = medidas.lock().unwrap();
-                        m.bytes += tam as u64;
-                        m.ms.push(inicio.elapsed().as_millis() as u64);
-                        return Ok(tam);
-                    }
+                    Ok(Ok(true)) => return Ok(tam),
                     Ok(Ok(false)) => {
                         if tentativa + 1 >= MAX_TENTATIVAS_REDE {
                             return Err("Telegram recusou gravar parte do arquivo.".to_string());
@@ -2919,6 +2941,7 @@ impl EnvioTelegram {
                             return Err(traduzir_erro_tg(&e.to_string()));
                         }
                         tokio::time::sleep(Duration::from_secs((tentativa as u64) + 1)).await;
+                        fila = Instant::now();
                     }
                     Err(_) => {
                         if tentativa + 1 >= MAX_TENTATIVAS_REDE {
@@ -2984,6 +3007,7 @@ impl EnvioTelegram {
     async fn concluir(mut self, caption: &str) -> Result<ResultadoEnvio, String> {
         let eh_grande = self.grande.unwrap_or(false);
         self.grande = Some(eh_grande);
+        let dreno = Instant::now();
         self.despejar(true).await?;
         if self.tamanho_conhecido.is_none() && !self.pendente.is_empty() {
             upload::aguardar(&mut self.voando).await?;
@@ -2999,6 +3023,7 @@ impl EnvioTelegram {
             self.idx = total;
         }
         upload::aguardar(&mut self.voando).await?;
+        self.medidas.lock().unwrap().dreno += dreno.elapsed();
         if let Some(esperado) = self.tamanho_conhecido {
             if self.recebido != esperado {
                 return Err(format!(
@@ -3025,6 +3050,7 @@ impl EnvioTelegram {
                 md5_checksum: String::new(),
             })
         };
+        let publicacao = Instant::now();
         let req = self.montar_send_media(input_file, caption);
         let upd = loop {
             while self.controle.espera() > 0 {
@@ -3047,6 +3073,7 @@ impl EnvioTelegram {
                 Err(e) => return Err(traduzir_erro_tg(&e.to_string())),
             }
         };
+        self.medidas.lock().unwrap().publicacao += publicacao.elapsed();
         let msg_id = extrair_msg_id_enviado(&upd)
             .ok_or_else(|| "Nao foi possivel identificar o ID da mensagem enviada.".to_string())?;
         Ok(ResultadoEnvio {

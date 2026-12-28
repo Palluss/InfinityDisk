@@ -278,7 +278,7 @@ pub fn autostart_ativo() -> bool {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        return std::process::Command::new("reg.exe")
+        std::process::Command::new("reg.exe")
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -287,7 +287,7 @@ pub fn autostart_ativo() -> bool {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .is_ok_and(|o| o.status.success());
+            .is_ok_and(|o| o.status.success())
     }
     #[cfg(not(windows))]
     false

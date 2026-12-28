@@ -1,0 +1,134 @@
+28/12/2026 | pc-gpu via SSH | Linux | 29ea0fd -> 6c17238
+NVIDIA GeForce RTX 4060
+rustc 1.101.0 (4fe83d837 2026-12-22)
+rclone v1.60.1-DEV
+TESTES CONTROLADOS (sem Telegram)
+base.log:SHA256 bb9b2afabc0197583a2cebfdc32dee34c450b8a23f9a801a8d76f51b28a00852
+base.log:Medianas lotes=343.27941ms fila=318.376538ms
+base.log:test result: ok. 48 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 13.58s
+base.log:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+hashbase.log:SHA256 719a8b3793fddcc9a853408d090bb107a3b9cdef9da2ceb40c08b4e348876c68
+hashbase.log:test webdav::tests::hash_300_mib ... ok
+hashbase.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 62.45s
+tests.log:test telegram::upload::quatro_produtores_compartilham_o_mesmo_orcamento ... ok
+tests.log:test telegram::upload::cancelar_na_fila_ou_sem_memoria_libera_o_proximo ... ok
+tests.log:test telegram::upload::fila_real_aguarda_o_maior_prazo_antes_de_reabrir ... ok
+tests.log:SHA256 bb9b2afabc0197583a2cebfdc32dee34c450b8a23f9a801a8d76f51b28a00852
+tests.log:Medianas lotes=343.225719ms fila=318.564995ms
+tests.log:test result: ok. 53 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 13.52s
+tests.log:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+hash2.log:SHA256 719a8b3793fddcc9a853408d090bb107a3b9cdef9da2ceb40c08b4e348876c68
+hash2.log:test webdav::tests::hash_300_mib ... ok
+hash2.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 58.80s
+fuse2.log:test webdav::tests::fuse_substituicao_cancelada ... ok
+fuse2.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 7.56s
+baseline-linux.log:    Finished `dev` profile [unoptimized] target(s) in 28.91s
+baseline-windows.log:    Finished `dev` profile [unoptimized] target(s) in 3.68s
+clippy-linux.log:    Finished `dev` profile [unoptimized] target(s) in 1.24s
+clippy-windows.log:    Finished `dev` profile [unoptimized] target(s) in 1.22s
+Teste avulso do script A/B em FUSE com backend em memoria e cifra, dois arquivos de 32 MiB
+{"arquivo": "bench-730c176c239f47b38fb09d5260b15bbd.bin", "sha256": "44763440ce3bde6af63b496949ede53f3169e4dbed927b4b04df4853eb115564", "leitura_s": 2.727034517098218, "removido": true}
+{"arquivo": "bench-bb3db51b3aa64570a9c75a3b58ef3102.bin", "sha256": "f0b0d125899a0284377db261c97a900d271a57ec316f43055a171ad820cc0641", "leitura_s": 2.7482258279342204, "removido": true}
+test webdav::tests::teste_ab ... ok
+
+SIMULACAO | bash test/janelas.sh base.rs
+base
+cenario kB/s p50 p95 inicio dreno ativos diferenca_fins total_ms
+uniforme 5322 2244 2496 570 2291 24 0 59100
+misto 4948 1779 4641 452 4289 24 0 63573
+curto 1774 1375 2454 570 1858 6 0 3545
+medio 4052 1634 2274 570 2212 14 0 8280
+abertura 3551 2184 3988 895 2385 21 0 13287
+compartilhado 4545 2720 2807 321 2743 24 0 69208
+estreito 1102 11382 11451 681 11383 24 0 285208
+satelite 7884 1393 1683 1314 1438 24 0 39897
+rapido 42281 203 254 188 229 22 0 7440
+assimetrico 8314 532 3209 287 6152 24 0 37836
+variavel 4320 1435 5813 439 4802 24 0 436814
+longo 4936 2321 3838 570 2572 24 0 382375
+duplo 5072 2293 3543 570 2458 24 274 124036
+quatro 3492 3593 3669 432 3596 24 437 360270
+partida
+cenario kB/s p50 p95 inicio dreno ativos diferenca_fins total_ms
+uniforme 5462 2226 2483 570 2344 24 0 57584
+misto 5070 1762 4669 452 4239 24 0 62034
+curto 1774 1375 2454 570 1858 6 0 3545
+medio 5008 1278 1766 570 1627 13 0 6700
+abertura 4117 1896 3640 895 2187 20 0 11459
+compartilhado 4545 2732 2808 321 2743 24 0 69208
+estreito 1102 11384 11452 681 11383 24 0 285208
+satelite 8080 1389 1655 1319 1462 24 0 38932
+rapido 45275 203 250 186 224 24 0 6948
+assimetrico 8384 536 3164 287 6363 24 0 37520
+variavel 4324 1430 5812 439 5035 24 0 436425
+longo 4958 2316 3827 570 2454 24 0 380657
+duplo 5131 2284 3559 570 2516 24 265 122595
+quatro 3492 3593 3670 432 3596 24 437 360270
+atual
+cenario kB/s p50 p95 inicio dreno ativos diferenca_fins total_ms
+uniforme 5445 1228 1878 570 1454 14 0 57772
+misto 5126 1182 3013 452 2209 14 0 61362
+curto 1774 1375 2454 570 1858 6 0 3545
+medio 4917 1253 2028 570 1700 14 0 6823
+abertura 3983 1778 3640 895 2181 18 0 11845
+compartilhado 4545 1368 1443 321 1384 12 0 69208
+estreito 1102 5676 5751 681 5701 12 0 285208
+satelite 8060 1392 1677 1319 1472 24 0 39028
+rapido 53480 211 259 186 234 24 0 5882
+assimetrico 8967 556 2452 287 3124 15 0 35079
+variavel 4348 1061 2935 439 2374 15 0 434034
+longo 4959 1251 2666 570 1688 14 0 380537
+duplo 5129 1242 2423 570 1808 14 379 122655
+quatro 3492 1795 2021 432 1792 12 431 360271
+partida vs base (perfis 1..256)
+rank 1 delta_taxa% -4.217 delta_p95% 5.822 id 141
+rank 13 delta_taxa% -0.650 delta_p95% 12.967 id 243
+rank 128 delta_taxa% 0.750 delta_p95% 0.166 id 223
+rank 244 delta_taxa% 6.901 delta_p95% -4.669 id 38
+acima_1% 114 abaixo_-1% 7 p95_menor 116
+partida vs base (perfis 257..512)
+rank 1 delta_taxa% -12.554 delta_p95% -10.202 id 435
+rank 13 delta_taxa% -0.261 delta_p95% 0.284 id 354
+rank 128 delta_taxa% 0.869 delta_p95% 8.112 id 439
+rank 244 delta_taxa% 6.186 delta_p95% -13.436 id 379
+acima_1% 119 abaixo_-1% 4 p95_menor 130
+atual vs base (perfis 1..256)
+rank 1 delta_taxa% -4.604 delta_p95% -27.193 id 2
+rank 13 delta_taxa% -0.742 delta_p95% -26.807 id 179
+rank 128 delta_taxa% 1.583 delta_p95% -17.985 id 32
+rank 244 delta_taxa% 14.913 delta_p95% -3.795 id 79
+acima_1% 138 abaixo_-1% 10 p95_menor 237
+atual vs base (perfis 257..512)
+rank 1 delta_taxa% -3.941 delta_p95% -16.849 id 460
+rank 13 delta_taxa% -1.855 delta_p95% -26.993 id 302
+rank 128 delta_taxa% 1.459 delta_p95% -1.420 id 429
+rank 244 delta_taxa% 16.144 delta_p95% -18.114 id 503
+acima_1% 139 abaixo_-1% 26 p95_menor 239
+
+SIMULACAO | bash test/vazao.sh base.rs
+base
+[200, 200, 200, 200] comum=0 RTT=80 pausa=0/1000 perda=0/1000 31374ms 10.027 MB/s p95=1056ms [156, 150, 150, 144]
+[200, 200, 200, 200] comum=0 RTT=800 pausa=0/1000 perda=0/1000 37597ms 8.367 MB/s p95=1573ms [158, 148, 149, 145]
+[200, 1200, 200, 200] comum=0 RTT=300 pausa=0/1000 perda=0/1000 45331ms 6.939 MB/s p95=5918ms [196, 36, 186, 182]
+[200, 200, 200, 200] comum=0 RTT=300 pausa=0/1000 perda=10/1000 36448ms 8.631 MB/s p95=2207ms [177, 152, 137, 134]
+[200, 200, 200, 200] comum=0 RTT=800 pausa=0/1000 perda=30/1000 51535ms 6.104 MB/s p95=3722ms [220, 139, 124, 117]
+[0, 0, 0, 0] comum=200 RTT=300 pausa=0/1000 perda=0/1000 120394ms 2.613 MB/s p95=1012ms [156, 149, 148, 147]
+[200, 200, 200, 200] comum=0 RTT=300 pausa=30/1000 perda=0/1000 35073ms 8.969 MB/s p95=1817ms [165, 142, 148, 145]
+[50, 50, 50, 50] comum=0 RTT=250 pausa=0/1000 perda=0/1000 12143ms 25.906 MB/s p95=463ms [169, 147, 146, 138]
+atual
+[200, 200, 200, 200] comum=0 RTT=80 pausa=0/1000 perda=0/1000 30460ms 10.327 MB/s p95=832ms [150, 149, 151, 150]
+[200, 200, 200, 200] comum=0 RTT=800 pausa=0/1000 perda=0/1000 36498ms 8.619 MB/s p95=1611ms [155, 149, 147, 149]
+[200, 1200, 200, 200] comum=0 RTT=300 pausa=0/1000 perda=0/1000 40547ms 7.758 MB/s p95=2481ms [191, 33, 189, 187]
+[200, 200, 200, 200] comum=0 RTT=300 pausa=0/1000 perda=10/1000 35921ms 8.757 MB/s p95=1272ms [173, 141, 141, 145]
+[200, 200, 200, 200] comum=0 RTT=800 pausa=0/1000 perda=30/1000 50300ms 6.254 MB/s p95=2738ms [209, 128, 127, 136]
+[0, 0, 0, 0] comum=200 RTT=300 pausa=0/1000 perda=0/1000 120394ms 2.613 MB/s p95=1012ms [150, 151, 150, 149]
+[200, 200, 200, 200] comum=0 RTT=300 pausa=30/1000 perda=0/1000 34450ms 9.131 MB/s p95=1628ms [156, 143, 147, 154]
+[50, 50, 50, 50] comum=0 RTT=250 pausa=0/1000 perda=0/1000 10738ms 29.295 MB/s p95=469ms [156, 148, 148, 148]
+
+SIMULACAO | prototipo descartado com media de ACKs por rodada | perfis 1..256
+atual vs base (256 perfis)
+rank 1 delta_taxa% -10.853 delta_p95% -14.263 id 230
+rank 13 delta_taxa% -8.088 delta_p95% -18.978 id 17
+rank 128 delta_taxa% -0.533 delta_p95% -36.009 id 33
+rank 244 delta_taxa% 8.995 delta_p95% -22.881 id 44
+acima_1% 64 abaixo_-1% 114 p95_menor 254

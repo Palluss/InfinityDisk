@@ -1,5 +1,7 @@
 # Transferências diretas a partir de bfa14c1
 
+Rodada seguinte sobre `29ea0fd` em [Upload adaptativo](vazao-013-adaptativa.md). Os números abaixo são históricos.
+
 ## O que sabemos
 
 O A/B anterior em Linux mediu B2 (dd04161 com vendor owncloud de 897b5f3), com 300 MiB por envio. Mediana de 2,40 MB/s, máximo de 4,00 MB/s e p95 de confirmação entre 7,67 s e 14,36 s. Os três hashes bateram. Nenhum FLOOD registrado. Cloudflare atingiu 21,45 MB/s em outra rota. Esses dados não isolam latência do servidor, fila local ou perda TCP. Não houve sessão no perfil padrão do PC de testes para repetir o A/B ao vivo.

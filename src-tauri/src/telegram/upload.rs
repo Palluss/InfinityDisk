@@ -3,7 +3,7 @@ use grammers_mtsender::{AutoSleep, RetryContext, RetryPolicy};
 use std::ops::ControlFlow;
 use tl::Identifiable;
 
-pub(super) const MAX: usize = 24;
+pub(super) const MAX: usize = 20;
 const CONEXOES: usize = 4;
 
 // FLOOD de transferencia e tratado fora do timeout da RPC.
@@ -41,6 +41,7 @@ struct Janela {
     canais: [Canal; CONEXOES],
     partida: bool,
     ate: Instant,
+    cautela_ate: Instant,
     bytes: usize,
     anterior: f64,
     latencia: Duration,
@@ -104,6 +105,7 @@ impl Janela {
             canais: std::array::from_fn(|_| Canal::novo()),
             partida: true,
             ate: agora,
+            cautela_ate: agora,
             bytes: 0,
             anterior: 0.,
             latencia: Duration::ZERO,
@@ -121,7 +123,7 @@ impl Janela {
         // So antecipar extras em arquivos grandes, nunca na retomada de FLOOD.
         if grande && self.partida {
             self.conexoes = CONEXOES;
-            self.limite = MAX;
+            self.limite = 3 * CONEXOES;
             self.partida = false;
         }
         // Desempate circular. Um socket lento deixa de acumular trabalho.
@@ -167,7 +169,10 @@ impl Janela {
         self.bytes += n;
         self.latencia += ack;
         let tempo = agora.duration_since(self.inicio).as_secs_f64();
-        if tempo < 1. || self.bytes < 4 * UP_PARTE {
+        // Apos FLOOD, observar dois segundos por ajuste e reabrir um canal por vez.
+        let cautela = agora < self.cautela_ate;
+        let intervalo = if cautela { 2. } else { 1. };
+        if tempo < intervalo || self.bytes < 4 * UP_PARTE {
             return;
         }
         let taxa = self.bytes as f64 / tempo;
@@ -175,11 +180,15 @@ impl Janela {
         // Amostras curtas de vazao oscilam quando confirmacoes chegam juntas.
         // Reduzir fila apenas se tambem subiu o custo por bloco confirmado.
         if self.anterior > 0. && taxa < self.anterior * 1.03 && media > self.media.mul_f64(1.15) {
-            self.limite = self.efetivo().saturating_sub(3).max(3);
+            self.limite = self.efetivo().saturating_sub(3).max(3.min(self.limite));
         } else if taxa > self.anterior * 1.03 {
-            self.limite = (self.limite + 4).min(MAX);
+            self.limite = if cautela {
+                (self.limite + 1).min(MAX / 2)
+            } else {
+                (self.limite + 2).min(MAX)
+            };
         }
-        self.conexoes = (self.conexoes + 2).min(CONEXOES);
+        self.conexoes = (self.conexoes + 1).min(CONEXOES);
         self.anterior = taxa;
         self.media = media;
         self.latencia = Duration::ZERO;
@@ -201,6 +210,9 @@ impl Janela {
             self.efetivo()
         };
         self.ate = self.ate.max(agora + Duration::from_secs(seg));
+        // O prazo de cautela começa ao terminar a maior espera, inclusive
+        // quando outras partes em trânsito recebem avisos sobrepostos.
+        self.cautela_ate = self.ate + Duration::from_secs(30);
         self.limite = (limite / 2).max(1);
         self.reiniciar(self.ate);
         self.conexoes = 1;
@@ -431,7 +443,7 @@ fn aumenta_limita_e_recua() {
     j.recuar(125);
     j.recuar(1);
     assert!(j.ate >= t + Duration::from_secs(125));
-    assert_eq!((j.limite, j.conexoes), (6, 1));
+    assert_eq!((j.limite, j.conexoes), (MAX / 4, 1));
 }
 
 pub(super) async fn aguardar(voando: &mut JoinSet<Result<usize, String>>) -> Result<(), String> {
@@ -547,6 +559,34 @@ fn resumo_separa_fila_e_ack_por_conexao() {
     assert!(resumo.contains("n=1 p50=30ms p95=30ms"));
     assert!(resumo.contains("fila_p95=80ms conexoes_n_p95ms=[(0, 0), (1, 30)"));
     assert!(resumo.contains("retries=1 timeouts=1"));
+}
+
+#[test]
+fn partida_e_retomada_crescem_sem_rajadas() {
+    let mut j = Janela::nova();
+    let t = j.inicio;
+    assert_eq!(j.reservar(t, true), Some(0));
+    j.ativos[0] = 0;
+    assert_eq!(j.limite, 12);
+    let ack = Duration::from_millis(200);
+    j.confirmar(0, 4 * UP_PARTE, t + Duration::from_secs(1), ack);
+    assert_eq!(j.limite, 14);
+    j.recuar(60);
+    let volta = j.ate;
+    j.recuar(1);
+    assert_eq!(j.ate, volta);
+    assert_eq!(j.cautela_ate, volta + Duration::from_secs(30));
+    assert_eq!(j.limite, 2);
+    j.confirmar(0, 4 * UP_PARTE, volta + Duration::from_secs(1), ack);
+    assert_eq!((j.limite, j.conexoes), (2, 1));
+    j.confirmar(0, 4 * UP_PARTE, volta + Duration::from_secs(2), ack);
+    assert_eq!((j.limite, j.conexoes), (3, 2));
+    for i in 2..=14 {
+        j.confirmar(0, i * 8 * UP_PARTE, j.inicio + Duration::from_secs(2), ack);
+        assert!(j.limite <= MAX / 2);
+    }
+    j.confirmar(0, 128 * UP_PARTE, volta + Duration::from_secs(30), ack);
+    assert_eq!(j.limite, MAX / 2 + 2);
 }
 
 #[test]

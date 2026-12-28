@@ -8,7 +8,7 @@ use crate::index_store::{
 };
 use crate::pastas;
 use crate::telegram::upload::Medidas;
-use crate::telegram::{EnvioFluxo, StorageBackend, CHUNK_DOWNLOAD};
+use crate::telegram::{EnvioFluxo, StorageBackend, CHUNK_DOWNLOAD, DOWN_PARALELO};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
@@ -33,7 +33,6 @@ pub const PART_SIZE: u64 = 1900 * 1024 * 1024;
 const FAKE_TOTAL: u64 = 1_125_899_906_842_624; // 1 PiB
 const CARENCIA_APAGAR_PADRAO_MS: u64 = 2 * 60 * 1000;
 const INTERVALO_EVENTO_PROGRESSO_MS: u64 = 250;
-const BLOCO_STREAM_PARALELO: u64 = CHUNK_DOWNLOAD * 4;
 const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -633,6 +632,25 @@ fn montar_resposta_get(
     r
 }
 
+// So iniciar prefetch depois de dois blocos seriais. O limite inclui respostas
+// prontas fora de ordem, mesmo quando o cliente HTTP para de consumir.
+fn fila_leitura<F, Fut>(
+    mut indices: std::ops::RangeInclusive<u64>,
+    seriais: u32,
+    ler: F,
+) -> impl futures_util::Stream<Item = Fut::Output>
+where
+    F: Fn(u64) -> Fut + Copy,
+    Fut: std::future::Future,
+{
+    let iniciais = indices.by_ref().take(seriais as usize).collect::<Vec<_>>();
+    futures_util::stream::iter(iniciais).then(ler).chain(
+        futures_util::stream::iter(indices)
+            .map(ler)
+            .buffered(DOWN_PARALELO),
+    )
+}
+
 fn criar_stream_leitura(ctx: DriveContext, no: NoIndice, start: u64, end: u64) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let total = end - start + 1;
@@ -647,17 +665,36 @@ fn criar_stream_leitura(ctx: DriveContext, no: NoIndice, start: u64, end: u64) -
             if part.size > 0 && part_end >= start && part_start <= end {
                 let rel_s = start.max(part_start) - part_start;
                 let rel_e = end.min(part_end) - part_start;
-                let mut cursor = rel_s;
-                while cursor <= rel_e {
-                    // Leituras pequenas (icones/cabecalhos) puxam 1 MiB; streaming continuo acelera 4x em paralelo.
-                    let janela = if blocos_consec >= 2 {
-                        BLOCO_STREAM_PARALELO
-                    } else {
-                        CHUNK_DOWNLOAD
+                // Alinhar evita buscar duas vezes o mesmo bloco em um Range parcial.
+                let ler = |i: u64| {
+                    let offset = i * CHUNK_DOWNLOAD;
+                    let inicio = offset.max(rel_s);
+                    let fim = (offset + CHUNK_DOWNLOAD - 1).min(rel_e);
+                    let leitura = ctx.storage.read_range(&part, inicio, fim);
+                    async move {
+                        let bytes = leitura.await?;
+                        if bytes.len() as u64 != fim - inicio + 1 {
+                            return Err("Bloco de download incompleto".to_string());
+                        }
+                        Ok(bytes)
+                    }
+                };
+                let indices = rel_s / CHUNK_DOWNLOAD..=rel_e / CHUNK_DOWNLOAD;
+                // Um Range curto desalinhado ja pedia os dois blocos em paralelo.
+                let seriais = if rel_e - rel_s < CHUNK_DOWNLOAD {
+                    0
+                } else {
+                    2u32.saturating_sub(blocos_consec)
+                };
+                let leituras = fila_leitura(indices, seriais, ler);
+                tokio::pin!(leituras);
+                loop {
+                    let item = tokio::select! {
+                        () = tx.closed() => break 'outer,
+                        item = leituras.next() => item,
                     };
-                    let fim_bloco = cursor.saturating_add(janela).saturating_sub(1).min(rel_e);
-                    match ctx.storage.read_range(&part, cursor, fim_bloco).await {
-                        Ok(bytes) if !bytes.is_empty() => {
+                    match item {
+                        Some(Ok(bytes)) => {
                             let n = bytes.len() as u64;
                             lidos = lidos.saturating_add(n);
                             blocos_consec = blocos_consec.saturating_add(1);
@@ -665,10 +702,9 @@ fn criar_stream_leitura(ctx: DriveContext, no: NoIndice, start: u64, end: u64) -
                             if tx.send(Ok(Bytes::from(bytes))).await.is_err() {
                                 break 'outer;
                             }
-                            cursor = cursor.saturating_add(n);
                         }
-                        Ok(_) => break,
-                        Err(e) => {
+                        None => break,
+                        Some(Err(e)) => {
                             ctx.log(format!("Falha ao ler {}: {e}", no.path));
                             let _ = tx.send(Err(std::io::Error::other(e))).await;
                             break 'outer;
@@ -1203,6 +1239,73 @@ mod tests {
         ctx.carencia_apagar_ms = 0;
         let srv = DriveServer::iniciar(ctx).await?;
         Ok((srv, mem))
+    }
+
+    #[tokio::test]
+    async fn hash_multipart_cifrado_e_range_desalinhado() -> Result<(), String> {
+        conferir_hash(CHUNK_DOWNLOAD * 12 + 53).await
+    }
+
+    #[tokio::test]
+    #[ignore = "Transferencia sintetica de 300 MiB em memoria"]
+    async fn hash_300_mib() -> Result<(), String> {
+        conferir_hash(300 * 1024 * 1024).await
+    }
+
+    async fn conferir_hash(tamanho: u64) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        let (mut srv, _) = iniciar_servidor_teste(CHUNK_DOWNLOAD * 9 + 37, true).await?;
+        let auth = ("Authorization", "Bearer tok-secreto");
+        let dados: Vec<u8> = (0..tamanho)
+            .map(|i| (i.wrapping_mul(0x9e3779b97f4a7c15) >> 56) as u8)
+            .collect();
+        let (st, _, _) = http_req(srv.port, "PUT", "/hash.bin", &[auth], &dados).await?;
+        assert_eq!(st, 201);
+        let (st, _, corpo) = http_req(srv.port, "GET", "/hash.bin", &[auth], &[]).await?;
+        assert_eq!(st, 200);
+        let hash = Sha256::digest(&corpo);
+        assert_eq!(hash, Sha256::digest(&dados));
+        println!("SHA256 {hash:x}");
+        let (st, _, fatia) = http_req(
+            srv.port,
+            "GET",
+            "/hash.bin",
+            &[auth, ("Range", "bytes=517239-5350312")],
+            &[],
+        )
+        .await?;
+        assert_eq!(st, 206);
+        assert_eq!(
+            Sha256::digest(&fatia),
+            Sha256::digest(&dados[517239..=5350312])
+        );
+        srv.encerrar().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fila_ordenada_com_atrasos() {
+        let ler = |i: u64| async move {
+            tokio::time::sleep(Duration::from_millis(if i % 7 == 0 { 30 } else { 3 })).await;
+            i
+        };
+        let mut lotes = Vec::new();
+        let mut fila = Vec::new();
+        for _ in 0..5 {
+            let inicio = Instant::now();
+            let mut anterior = vec![ler(0).await, ler(1).await];
+            for i in (2..66).step_by(DOWN_PARALELO) {
+                anterior.extend(futures_util::future::join_all((i..i + 4).map(ler)).await);
+            }
+            lotes.push(inicio.elapsed());
+            let inicio = Instant::now();
+            let atual = fila_leitura(0..=65, 2, ler).collect::<Vec<_>>().await;
+            fila.push(inicio.elapsed());
+            assert_eq!(atual, anterior);
+        }
+        lotes.sort();
+        fila.sort();
+        println!("Medianas lotes={:?} fila={:?}", lotes[2], fila[2]);
     }
 
     #[tokio::test]

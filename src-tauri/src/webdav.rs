@@ -939,6 +939,7 @@ async fn tratar_put(ctx: &DriveContext, req: Request<Body>, caminho: &str) -> Re
     };
     let mut st = EstadoPut::novo(ctx, caminho, total, chave, canal_ref);
     let inicio = Instant::now();
+    st.medidas.lock().unwrap().inicio = Some(inicio);
     let resultado = {
         let mut intervalo = tokio::time::interval(Duration::from_secs(1));
         let medidas = st.medidas.clone();

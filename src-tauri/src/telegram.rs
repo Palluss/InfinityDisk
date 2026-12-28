@@ -2857,12 +2857,10 @@ impl EnvioTelegram {
     ) -> Result<(), String> {
         let controle = self.controle.clone();
         let mut fila = Instant::now();
-        let permissao = controle
-            .blocos
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| e.to_string())?;
+        // Um unico bloco novo por produtor aguarda despacho. As RPCs seguem
+        // em paralelo e cada retry conserva sua permissao de memoria.
+        let permissao = controle.bloco(&self.cancelado).await?;
+        let mut primeira = Some(controle.vaga(&self.client, &self.cancelado, grande).await?);
         let medidas = self.medidas.clone();
         let principal = self.client.clone();
         let file_id = self.file_id;
@@ -2871,10 +2869,19 @@ impl EnvioTelegram {
             let _bloco = permissao;
             let tam = bytes.len();
             for tentativa in 0..MAX_TENTATIVAS_REDE {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("Envio cancelado.".to_string());
-                }
-                let (vaga, client) = controle.vaga(&principal, &cancel).await?;
+                let (vaga, client) = loop {
+                    let reserva = match primeira.take() {
+                        Some(v) => v,
+                        None => controle.vaga(&principal, &cancel, grande).await?,
+                    };
+                    // Cancelamento ou FLOOD entre a reserva e o inicio da tarefa.
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Envio cancelado.".to_string());
+                    }
+                    if controle.espera() == 0 {
+                        break reserva;
+                    }
+                };
                 medidas
                     .lock()
                     .unwrap()
@@ -3000,6 +3007,7 @@ impl EnvioTelegram {
     async fn concluir(mut self, caption: &str) -> Result<ResultadoEnvio, String> {
         let eh_grande = self.grande.unwrap_or(false);
         self.grande = Some(eh_grande);
+        let dreno = Instant::now();
         self.despejar(true).await?;
         if self.tamanho_conhecido.is_none() && !self.pendente.is_empty() {
             upload::aguardar(&mut self.voando).await?;
@@ -3015,6 +3023,7 @@ impl EnvioTelegram {
             self.idx = total;
         }
         upload::aguardar(&mut self.voando).await?;
+        self.medidas.lock().unwrap().dreno += dreno.elapsed();
         if let Some(esperado) = self.tamanho_conhecido {
             if self.recebido != esperado {
                 return Err(format!(
@@ -3041,6 +3050,7 @@ impl EnvioTelegram {
                 md5_checksum: String::new(),
             })
         };
+        let publicacao = Instant::now();
         let req = self.montar_send_media(input_file, caption);
         let upd = loop {
             while self.controle.espera() > 0 {
@@ -3063,6 +3073,7 @@ impl EnvioTelegram {
                 Err(e) => return Err(traduzir_erro_tg(&e.to_string())),
             }
         };
+        self.medidas.lock().unwrap().publicacao += publicacao.elapsed();
         let msg_id = extrair_msg_id_enviado(&upd)
             .ok_or_else(|| "Nao foi possivel identificar o ID da mensagem enviada.".to_string())?;
         Ok(ResultadoEnvio {

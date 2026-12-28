@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fonte=src-tauri/src/telegram/upload.rs
 if [[ -n ${1:-} ]]; then
-  cp "$1" "$tmp/base" # snapshot exportado por git show bfa14c1 em host sem checkout
+  cp "$1" "$tmp/base" # snapshot de bfa14c1 ou 29ea0fd em host sem checkout
 else
   git show "bfa14c1:$fonte" > "$tmp/base"
 fi
@@ -15,7 +15,23 @@ for versao in base atual; do
   {
     echo 'use std::time::{Instant, Duration}; const UP_PARTE:usize=524288;'
     sed -n '/^pub(super) const MAX:/,/^const CONEXOES:/p; /^struct Janela {/,/^pub(super) struct Controle {/ { /^pub(super) struct Controle {/!p; }' "$arquivo" | sed 's/pub(super) //'
-    if [[ $versao == base ]]; then
+    if [[ $versao == base ]] && grep -q 'fn reservar(' "$arquivo"; then
+      # Janela de 29ea0fd.
+      cat <<'RS'
+impl Janela {
+    fn despachar(&mut self, agora: Instant) -> Option<usize> {
+        let i = self.reservar(agora)?;
+        self.renovar[i] = false;
+        Some(i)
+    }
+    fn retorno(&mut self, i: usize, agora: Instant, ack: Duration, erro: bool) {
+        if erro { self.falha(i, agora); }
+        else { self.confirmar(UP_PARTE, agora, ack); }
+        self.ativos[i] -= 1;
+    }
+}
+RS
+    elif [[ $versao == base ]]; then
       # Adaptador do round-robin e da falha de Controle::vaga/falha da 0.13.0.
       cat <<'RS'
 impl Janela {
@@ -37,14 +53,14 @@ RS
       cat <<'RS'
 impl Janela {
     fn despachar(&mut self, agora: Instant) -> Option<usize> {
-        let i = self.reservar(agora)?;
+        let i = self.reservar(agora, true)?;
         self.renovar[i] = false;
         Some(i)
     }
     fn retorno(&mut self, i: usize, agora: Instant, ack: Duration, erro: bool) {
-        self.ativos[i] -= 1;
         if erro { self.falha(i, agora); }
-        else { self.confirmar(UP_PARTE, agora, ack); }
+        else { self.confirmar(i, UP_PARTE, agora, ack); }
+        self.ativos[i] -= 1;
     }
 }
 RS

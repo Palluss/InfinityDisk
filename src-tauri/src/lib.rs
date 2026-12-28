@@ -369,13 +369,13 @@ fn garantir_icone_desktop_linux() {
     let apps_dir = data_dir.join("applications");
     let desktop_path = apps_dir.join("app.infinitydisk.desktop");
     if !sistema_desktop.exists() && !desktop_path.exists() {
-        let Ok(exe) = std::env::current_exe() else {
+        let Ok(exe) = config::desktop_exe() else {
             return;
         };
         if std::fs::create_dir_all(&apps_dir).is_ok() {
             let desktop = format!(
                 "[Desktop Entry]\nType=Application\nName=InfinityDisk\nExec=\"{}\"\nIcon={}\nStartupWMClass=app.infinitydisk\nNoDisplay=true\nTerminal=false\n",
-                exe.display(),
+                exe,
                 icone_path.display()
             );
             let _ = std::fs::write(&desktop_path, desktop);
@@ -391,10 +391,13 @@ const PORTA_INSTANCIA: u16 = 47_653;
 const SAUDACAO: &[u8] = b"InfinityDisk\n";
 
 /// `Err(())` quando outra instancia ja esta aberta (ela recebe o pedido de mostrar a janela).
-fn reservar_instancia() -> Result<Option<TcpListener>, ()> {
+fn reservar_instancia(oculto: bool) -> Result<Option<TcpListener>, ()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], PORTA_INSTANCIA));
     if let Ok(l) = TcpListener::bind(addr) {
         return Ok(Some(l));
+    }
+    if oculto {
+        return Err(());
     }
     let prazo = Duration::from_secs(2);
     let Ok(mut outra) = TcpStream::connect_timeout(&addr, prazo) else {
@@ -492,10 +495,22 @@ fn iniciar_tarefas_fundo(eng: Arc<Engine>, app: AppHandle) {
 /// # Panics
 /// Encerra o processo se o runtime Tauri nao conseguir inicializar.
 pub fn run() {
-    let Ok(ouvinte) = reservar_instancia() else {
+    let oculto = std::env::args_os().skip(1).any(|a| a == "--oculto");
+    let caminhos = CaminhosApp::padrao();
+    let auto = config::carregar_config(&caminhos).auto_start;
+    if oculto && auto == Some(false) {
+        let _ = config::configurar_autostart(false);
+        return;
+    }
+    let Ok(ouvinte) = reservar_instancia(oculto) else {
         return;
     };
-    let engine = Engine::novo(CaminhosApp::padrao());
+    if let Some(ativo) = auto {
+        if config::configurar_autostart(ativo).is_err() {
+            config::registrar_log(&caminhos, "Erro ao atualizar início automático");
+        }
+    }
+    let engine = Engine::novo(caminhos);
     let eng_setup = Arc::clone(&engine);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -514,7 +529,10 @@ pub fn run() {
             if let Some(l) = ouvinte {
                 ouvir_outras_instancias(l, app.handle().clone());
             }
-            let _ = criar_bandeja(app.handle());
+            let bandeja = criar_bandeja(app.handle());
+            if !oculto || bandeja.is_err() {
+                mostrar_janela(app.handle());
+            }
             iniciar_tarefas_fundo(Arc::clone(&eng_setup), app.handle().clone());
             Ok(())
         })

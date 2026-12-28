@@ -38,3 +38,34 @@ try {
         if (!$child.HasExited) { $child.Kill() }
     }
 }
+
+if (!$Fixture) {
+    $exe = Join-Path $root 'infinitydisk.exe'
+    $cfg = Join-Path $env:APPDATA 'InfinityDisk'
+    New-Item -ItemType Directory -Force $cfg | Out-Null
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    '{"autoStart":true,"autoMount":false}' | Set-Content "$cfg\config.json"
+    $child = Start-Process $exe -PassThru
+    try {
+        Start-Sleep 6
+        if ($child.HasExited) { throw 'Manual startup failed' }
+        $value = Get-ItemPropertyValue $runKey InfinityDisk
+        if ($value -ne "`"$exe`" --oculto") { throw "Invalid Run entry $value" }
+    } finally { if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() } }
+    $child = Start-Process $exe -ArgumentList '--oculto' -PassThru
+    try {
+        Start-Sleep 6
+        $child.Refresh()
+        if ($child.HasExited -or $child.MainWindowHandle -ne 0) { throw 'Hidden login failed' }
+    } finally { if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() } }
+    '{"autoStart":false,"autoMount":false}' | Set-Content "$cfg\config.json"
+    $child = Start-Process $exe -ArgumentList '--oculto' -PassThru
+    if (!$child.WaitForExit(10000) -or (Get-ItemPropertyValue $runKey InfinityDisk -ErrorAction SilentlyContinue)) { throw 'Disabled login failed' }
+    $upgrade = Start-Process $setup.FullName -ArgumentList "/P /UPDATE /R /ARGS" -PassThru
+    if (!$upgrade.WaitForExit(60000) -or $upgrade.ExitCode) { throw 'Update failed' }
+    Start-Sleep 6
+    $restarted = Get-Process infinitydisk -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+    if (!$restarted) { throw 'Update did not restart installed executable' }
+    $restarted.Kill()
+    Write-Host 'Run, hidden/disabled login and NSIS update restart passed'
+}

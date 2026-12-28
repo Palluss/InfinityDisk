@@ -823,7 +823,12 @@ impl Engine {
             let _ = eng_pastas.ciclo_pastas_rapido().await;
         });
         let restaurar = self.marcador_montagem();
-        if auto_mount || (cfg!(windows) && restaurar.is_file()) {
+        let pos_update =
+            cfg!(windows) && restaurar.is_file() && !std::env::args_os().any(|a| a == "--oculto");
+        if cfg!(windows) && restaurar.is_file() && !pos_update {
+            let _ = std::fs::remove_file(&restaurar);
+        }
+        if auto_mount || pos_update {
             let eng = Arc::clone(self);
             tokio::spawn(async move {
                 if eng.mount(None).await.is_ok() && cfg!(windows) {
@@ -1827,7 +1832,9 @@ impl Engine {
     /// # Errors
     /// Retorna erro se falhar ao criar pasta de cache, configurar autostart ou gravar configuracao.
     pub async fn salvar_opcoes(&self, o: SalvarOpcoesPayload) -> Result<Value, String> {
-        let auto_start_opt = o.auto_start;
+        if let Some(v) = o.auto_start {
+            configurar_autostart(v)?;
+        }
         let (remontar, ocupado, letra_atual) = {
             let mut rt = self.rt.lock().await;
             let mudou = aplicar_opcoes_em_runtime(&mut rt, &self.caminhos, &o)?;
@@ -1841,12 +1848,6 @@ impl Engine {
                 rt.mounter.letter.clone(),
             )
         };
-        if let Some(v) = auto_start_opt {
-            if let Err(e) = configurar_autostart(v) {
-                self.log(format!("Aviso ao configurar autostart no SO: {e}"))
-                    .await;
-            }
-        }
         self.salvar_config_atual().await?;
         self.emitir_estado().await;
         if remontar {

@@ -294,6 +294,27 @@ pub fn autostart_ativo() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn desktop_exe() -> Result<String, String> {
+    let path = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(Ok)
+        .unwrap_or_else(std::env::current_exe)
+        .map_err(|e| e.to_string())?;
+    let exe = path.to_str().ok_or("Caminho inválido")?;
+    if exe.contains(['\n', '\r']) {
+        return Err("Caminho inválido".into());
+    }
+    // Desktop Entry unescapes the string once before parsing quoted arguments.
+    Ok(exe
+        .replace('\\', r"\\\\")
+        .replace('"', r#"\\""#)
+        .replace('$', r"\\$")
+        .replace('`', r"\\`")
+        .replace('%', "%%"))
+}
+
+#[cfg(target_os = "linux")]
 fn configurar_autostart_os(ativo: bool) -> Result<(), String> {
     let cfg_dir = dirs::config_dir()
         .ok_or_else(|| "Diretorio de configuracao do usuario indisponivel.".to_string())?;
@@ -306,10 +327,10 @@ fn configurar_autostart_os(ativo: bool) -> Result<(), String> {
         return Ok(());
     }
     fs::create_dir_all(&dir).map_err(|e| format!("Falha ao criar pasta autostart: {e}"))?;
-    let exe = std::env::current_exe().map_err(|e| format!("Falha ao localizar executavel: {e}"))?;
+    let exe = desktop_exe()?;
     let conteudo = format!(
         "[Desktop Entry]\nType=Application\nName=InfinityDisk\nComment=Telegram como HD ilimitado\nExec=\"{}\" --oculto\nIcon=app.infinitydisk\nStartupWMClass=app.infinitydisk\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-        exe.display()
+        exe
     );
     fs::write(&arquivo, conteudo).map_err(|e| format!("Falha ao gravar autostart: {e}"))
 }
@@ -319,7 +340,10 @@ fn configurar_autostart_os(ativo: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if !ativo {
-        let _ = std::process::Command::new("reg.exe")
+        if !autostart_ativo() {
+            return Ok(());
+        }
+        let status = std::process::Command::new("reg.exe")
             .args([
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -328,7 +352,11 @@ fn configurar_autostart_os(ativo: bool) -> Result<(), String> {
                 "/f",
             ])
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Falha ao remover início automático".into());
+        }
         return Ok(());
     }
     let exe = std::env::var("PORTABLE_EXECUTABLE_FILE")
